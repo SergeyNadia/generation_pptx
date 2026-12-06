@@ -1,0 +1,6 @@
+# Дополнение к конфигурации образа Qdrant (загружается как config/local.yaml).
+# Проверено на qdrant 1.20.3: local.yaml применяется поверх config/production.yaml.
+log_level: INFO
+telemetry_disabled: true
+service:
+  enable_cors: false

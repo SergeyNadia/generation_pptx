@@ -1,0 +1,128 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.13"
+  HADOLINT_VERSION: "v2.15.1"
+  GITLEAKS_VERSION: "8.30.1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --all-packages --frozen
+      - name: ruff
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: mypy
+        run: uv run mypy libs/contracts/pptxgen_contracts services/backend/app services/llm/llm_service services/mcp/mcp_service
+      - name: docker compose config
+        run: docker compose --env-file .env.example config -q
+      - name: hadolint
+        run: |
+          curl -sSfL -o /usr/local/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64"
+          chmod +x /usr/local/bin/hadolint
+          hadolint services/*/Dockerfile
+      - name: gitleaks
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz gitleaks
+          ./gitleaks dir . --config .gitleaks.toml --redact --no-banner
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --all-packages --frozen
+      - run: uv run pytest
+
+  integration:
+    # Настоящие Postgres, Qdrant и SeaweedFS из наших образов (services/*/Dockerfile).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --all-packages --frozen
+      - name: тестовая инфраструктура
+        run: |
+          make test-infra-up
+          python3 scripts/wait_test_infra.py >> "$GITHUB_ENV"
+      - run: uv run pytest -m integration
+      - name: логи при ошибке
+        if: failure()
+        run: for c in pptxgen-test-pg pptxgen-test-qdrant pptxgen-test-s3; do docker logs --tail=100 $c; done
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: services/frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      # e2e Playwright в режиме fake: scripts/e2e_backend.py (backend с портами в памяти)
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.13"
+      - run: uv sync --frozen
+        working-directory: .
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: playwright-traces
+          path: services/frontend/test-results
+
+  stack:
+    # Критерий готовности каждого этапа: семь сервисов healthy и сети по матрице 3.5.
+    needs: [lint, unit, integration, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: .env из шаблона (режим fake, без ключей)
+        run: cp .env.example .env
+      - name: docker compose up
+        run: docker compose up -d --build --wait --wait-timeout 600
+      - name: проверка стека
+        run: python3 scripts/check_stack.py
+      - name: данные переживают down/up
+        run: python3 scripts/check_stack.py --persistence full
+      - name: логи при ошибке
+        if: failure()
+        run: docker compose logs --no-color --tail=300
+      - name: остановка
+        if: always()
+        run: docker compose down -v

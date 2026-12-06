@@ -1,0 +1,13 @@
+# Все текстовые файлы в репозитории — с LF. На Windows git не превратит их в CRLF,
+# иначе shell-скрипты в Docker-образах (initdb, entrypoint) перестанут запускаться.
+* text=auto eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+*.ps1 text eol=crlf
+
+*.pptx binary
+*.docx binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.ico binary

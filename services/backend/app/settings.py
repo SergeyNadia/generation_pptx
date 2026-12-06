@@ -1,0 +1,160 @@
+"""Настройки backend из окружения (переменные задаёт docker-compose.yml из единого .env).
+
+Адреса баз собираются из частей с экранированием: пароль со спецсимволами не ломает URL.
+Слабые секреты (change-me, короткие) в prod не допускаются, в dev — предупреждение.
+"""
+
+import logging
+from decimal import Decimal
+from functools import lru_cache
+from typing import Literal
+
+from psycopg.conninfo import make_conninfo
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
+
+log = logging.getLogger("pptxgen.backend.settings")
+
+PLACEHOLDER_SECRETS = {"", "change-me", "changeme", "secret", "password"}
+MIN_JWT_SECRET_LENGTH = 32
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="", case_sensitive=False, extra="ignore")
+
+    env: Literal["dev", "test", "prod"] = "dev"
+
+    # ── postgres: базы app и checkpoints (роль app_user) ──
+    pg_host: str = "postgres"
+    pg_port: int = 5432
+    app_db_user: str = "app_user"
+    app_db_password: SecretStr = SecretStr("")
+    app_db_name: str = "app"
+    checkpoints_db_name: str = "checkpoints"
+
+    # ── seaweedfs (S3 API): внутренний адрес для работы, публичный — для подписи ссылок ──
+    s3_endpoint: str = "http://seaweedfs:8333"
+    s3_public_endpoint: str = "http://localhost:8333"
+    s3_access_key: SecretStr = SecretStr("")
+    s3_secret_key: SecretStr = SecretStr("")
+    s3_bucket: str = "pptxgen"
+    s3_region: str = "us-east-1"
+    signed_url_ttl_s: int = 900
+
+    # ── llm ──
+    llm_url: str = "http://llm:8200"
+    llm_service_token: SecretStr = SecretStr("")
+
+    # ── API, авторизация ──
+    jwt_secret: SecretStr = SecretStr("")
+    jwt_ttl_min: int = 60
+    auth_registration: bool = True
+    cors_origins: str = "http://localhost:3000"
+
+    # ── лимиты (ТЗ) ──
+    budget_usd: Decimal = Decimal("0.20")
+    max_slides: int = 20
+    max_files: int = 10
+    max_file_mb: int = 20
+    job_timeout_s: int = 600
+    recursion_limit_generate: int = 60
+    recursion_limit_edit: int = 30
+    json_retries: int = 2
+
+    # ── документы и RAG (раздел 5.2): стартовые значения, подбираются на датасете ──
+    chunk_target_min: int = 300
+    chunk_target_max: int = 400
+    chunk_min_tokens: int = 80
+    chunk_max_tokens: int = 512  # не больше лимита входа модели эмбеддингов
+    quality_min_text_chars: int = 200
+    allowed_languages: str = "ru,en"
+    context_budget_tokens: int = 3500
+    search_top_k: int = 20
+
+    # ── генерация (раздел 5.3) ──
+    allowed_link_hosts: str = ""  # белый список хостов ссылок в тексте слайдов, через запятую
+    pptx_template: str = ""  # путь к шаблону .pptx; пусто — встроенный шаблон python-pptx
+    job_workers: int = 2  # одновременно выполняемых задач в процессе backend
+    core_engine: Literal["graph", "agent"] = "graph"  # режим по умолчанию (этап 7b)
+    agent_recursion_limit: int = 100  # шаги Deep Agent: вызов модели и инструментов
+
+    @property
+    def max_file_bytes(self) -> int:
+        return self.max_file_mb * 1024 * 1024
+
+    @property
+    def max_request_bytes(self) -> int:
+        """Верхняя граница тела multipart-запроса: все файлы плюс запас на поля и заголовки."""
+        return self.max_files * self.max_file_bytes + 1024 * 1024
+
+    @property
+    def allowed_language_set(self) -> frozenset[str]:
+        return frozenset(x.strip().lower() for x in self.allowed_languages.split(",") if x.strip())
+
+    @property
+    def allowed_link_host_set(self) -> frozenset[str]:
+        return frozenset(
+            x.strip().lower().rstrip(".") for x in self.allowed_link_hosts.split(",") if x.strip()
+        )
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    def app_db_url(self) -> URL:
+        return URL.create(
+            "postgresql+psycopg",
+            username=self.app_db_user,
+            password=self.app_db_password.get_secret_value(),
+            host=self.pg_host,
+            port=self.pg_port,
+            database=self.app_db_name,
+        )
+
+    def checkpoints_conninfo(self) -> str:
+        """Строка подключения libpq для чекпойнтера LangGraph (база checkpoints)."""
+        return make_conninfo(
+            host=self.pg_host,
+            port=self.pg_port,
+            dbname=self.checkpoints_db_name,
+            user=self.app_db_user,
+            password=self.app_db_password.get_secret_value(),
+        )
+
+    def weak_secrets(self) -> list[str]:
+        secrets = {
+            "JWT_SECRET": self.jwt_secret,
+            "APP_DB_PASSWORD": self.app_db_password,
+            "S3_ACCESS_KEY": self.s3_access_key,
+            "S3_SECRET_KEY": self.s3_secret_key,
+            "LLM_SERVICE_TOKEN": self.llm_service_token,
+        }
+        weak = [name for name, value in secrets.items() if _is_placeholder(value)]
+        jwt_value = self.jwt_secret.get_secret_value()
+        if "JWT_SECRET" not in weak and len(jwt_value) < MIN_JWT_SECRET_LENGTH:
+            weak.append("JWT_SECRET")
+        return weak
+
+    def check_secrets(self) -> list[str]:
+        """prod: отказ при слабых секретах, dev/test: предупреждение.
+
+        Пустой JWT_SECRET — отказ всегда.
+        """
+        if not self.jwt_secret.get_secret_value():
+            raise RuntimeError("JWT_SECRET не задан: без него токены можно подделать")
+        weak = self.weak_secrets()
+        if weak and self.env == "prod":
+            raise RuntimeError(f"слабые секреты в prod: {', '.join(weak)}")
+        if weak:
+            log.warning("слабые секреты (допустимо только для разработки): %s", ", ".join(weak))
+        return weak
+
+
+def _is_placeholder(value: SecretStr) -> bool:
+    return value.get_secret_value().strip().lower() in PLACEHOLDER_SECRETS
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

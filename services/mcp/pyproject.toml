@@ -1,0 +1,31 @@
+[project]
+name = "pptxgen-mcp"
+version = "0.1.0"
+description = "pptxgen mcp: MCP-сервер инструментов (ClamAV, Docling, LibreOffice, банк картинок, Qdrant)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pptxgen-contracts",
+    "mcp>=2.3,<3",
+    "uvicorn[standard]>=0.55",
+    "pydantic-settings>=2.16",
+    "qdrant-client>=1.20",
+    "boto3>=1.44",
+    "pypdfium2>=4.30",
+    "pillow>=11",
+    "httpx>=0.29",
+]
+
+[tool.uv]
+# Пересборка колеса при любом изменении кода: по умолчанию uv смотрит только на pyproject.toml,
+# и кэш (в том числе --mount=type=cache в Dockerfile) отдал бы старую версию пакета.
+cache-keys = [{ file = "pyproject.toml" }, { file = "**/*.py" }]
+
+[tool.uv.sources]
+pptxgen-contracts = { workspace = true }
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mcp_service"]

@@ -1,0 +1,16 @@
+title = "pptxgen gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Шаблоны и зависимости без секретов"
+paths = [
+  '''(^|/)\.env\.example$''',
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)uv\.lock$''',
+  '''(^|/)node_modules/''',
+  '''(^|/)\.venv/''',
+  '''(^|/)\.next/''',
+]
+regexes = ['''change-me''']

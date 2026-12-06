@@ -1,0 +1,88 @@
+[project]
+name = "pptxgen"
+version = "0.1.0"
+description = "pptxgen — генератор и редактор презентаций (монорепозиторий: семь сервисов, один compose, один .env)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+    "hypothesis>=6.170",
+    "ruff>=0.17",
+    "mypy>=2.4",
+    "pyyaml>=6.0",
+    "types-pyyaml>=6.0",
+    "httpx>=0.29",
+    "pre-commit>=4.7",
+    "boto3-stubs[s3]>=1.44",
+    "types-defusedxml>=0.7",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["libs/contracts", "services/backend", "services/llm", "services/mcp"]
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = [
+    "libs/contracts/tests",
+    "services/backend/tests",
+    "services/llm/tests",
+    "services/mcp/tests",
+    "tests",
+]
+addopts = "--import-mode=importlib -ra --strict-markers -m 'not live and not stack'"
+# Вспомогательные модули тестов: каталог атакующих файлов backend, эталонный набор поиска llm.
+pythonpath = ["services/backend/tests", "services/llm/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: нужен настоящий Postgres, SeaweedFS или Qdrant (адреса в переменных TEST_*)",
+    "security: тесты безопасности (каталог атак, IDOR, SSRF, секреты)",
+    "stack: проверки поднятого docker compose (python scripts/check_stack.py)",
+    "live: обращение к настоящему провайдеру моделей; вручную, не блокирует PR",
+]
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["services/frontend", "eval/reports"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "S", "SIM", "RUF", "ASYNC", "PT", "TID", "C4", "PIE", "RET",
+]
+ignore = [
+    "RUF001", "RUF002", "RUF003",  # кириллица в строках и комментариях — норма для проекта
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Раздел 6: SQL только через SQLAlchemy с параметрами. Сырой текстовый SQL запрещён вне миграций.
+"sqlalchemy.text".msg = "Сырой SQL запрещён (раздел 6). Используйте выражения SQLAlchemy с параметрами."
+"sqlalchemy.sql.text".msg = "Сырой SQL запрещён (раздел 6). Используйте выражения SQLAlchemy с параметрами."
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S101", "S105", "S106", "S108", "S603", "S607", "PT011"]
+"tests/**" = ["S101", "S105", "S106", "S108", "S603", "S607"]
+"scripts/**" = ["S603", "S607"]
+"conftest.py" = ["S101", "S603", "S607"]
+"**/migrations/**" = ["TID251", "E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+ignore_missing_imports = true
+plugins = ["pydantic.mypy"]

@@ -1,0 +1,20 @@
+# Контекст сборки Python-сервисов — корень репозитория. В образ не должно попасть лишнее.
+.env
+.env.*
+!.env.example
+.git
+.github
+.venv
+**/__pycache__
+**/*.pyc
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.hypothesis
+.sync
+services/frontend
+docs
+eval
+tests
+**/tests
+*.md

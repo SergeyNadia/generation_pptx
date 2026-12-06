@@ -1,0 +1,279 @@
+# pptxgen: единственный compose на все семь сервисов (раздел 2.4).
+# Каждый сервис получает ТОЛЬКО свои переменные: environment с подстановкой из единого .env.
+# env_file не используется: иначе все сервисы получили бы все секреты (раздел 7.2).
+name: pptxgen
+
+x-restart: &restart
+  restart: unless-stopped
+
+x-healthcheck-timing: &hc-timing
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 30s
+
+# Сети (раздел 3.6, уточнено на этапе 0 — см. docs/architecture.md, раздел 2.5).
+# Каждая пара сервисов в общей сети — это разрешённая связь из матрицы 3.5, и только она:
+#   front    — frontend, backend, seaweedfs: опубликованные порты для браузера; backend → S3.
+#              Без маскарадинга (NAT): порты публикуются, а выхода в интернет нет.
+#   data     — backend → llm; backend и llm → postgres.
+#   tools    — llm → mcp (MCP по HTTP).
+#   storage  — mcp → seaweedfs (S3 API по ключу файла).
+#   vectors  — mcp → qdrant. Больше в этой сети никого нет.
+#   egress   — выход в интернет: только llm (OpenRouter, Langfuse) и mcp (find_image).
+networks:
+  front:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  data:
+    internal: true
+  storage:
+    internal: true
+  tools:
+    internal: true
+  vectors:
+    internal: true
+  egress:
+    driver: bridge
+
+volumes:
+  pg_data: {}
+  qdrant_data: {}
+  seaweed_data: {}
+
+services:
+  # ─────────────────────────────────────────────── 1 · frontend
+  frontend:
+    <<: *restart
+    build:
+      context: ./services/frontend
+    image: pptxgen/frontend:dev
+    environment:
+      # BFF: браузер ходит на свой origin, сервер Next.js — во внутренний адрес backend
+      BACKEND_INTERNAL_URL: http://backend:8000
+      COOKIE_SECURE: ${COOKIE_SECURE}
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [front]
+    depends_on:
+      backend: { condition: service_healthy }
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      <<: *hc-timing
+
+  # ─────────────────────────────────────────────── 2 · backend (без ключей провайдеров и без интернета)
+  backend:
+    <<: *restart
+    build:
+      context: .
+      dockerfile: services/backend/Dockerfile
+      args:
+        EVAL_FRAMEWORKS: ${EVAL_FRAMEWORKS:-false}
+    image: pptxgen/backend:dev
+    environment:
+      ENV: ${ENV}
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      APP_DB_USER: app_user
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      S3_ENDPOINT: http://seaweedfs:8333
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_BUCKET: ${S3_BUCKET}
+      LLM_URL: http://llm:8200
+      LLM_SERVICE_TOKEN: ${LLM_SERVICE_TOKEN}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_TTL_MIN: ${JWT_TTL_MIN}
+      AUTH_REGISTRATION: ${AUTH_REGISTRATION}
+      SIGNED_URL_TTL_S: ${SIGNED_URL_TTL_S}
+      CORS_ORIGINS: ${CORS_ORIGINS}
+      BUDGET_USD: ${BUDGET_USD}
+      MAX_SLIDES: ${MAX_SLIDES}
+      MAX_FILES: ${MAX_FILES}
+      MAX_FILE_MB: ${MAX_FILE_MB}
+      JOB_TIMEOUT_S: ${JOB_TIMEOUT_S}
+      RECURSION_LIMIT_GENERATE: ${RECURSION_LIMIT_GENERATE}
+      RECURSION_LIMIT_EDIT: ${RECURSION_LIMIT_EDIT}
+      JSON_RETRIES: ${JSON_RETRIES}
+      ALLOWED_LANGUAGES: ${ALLOWED_LANGUAGES}
+      CHUNK_MAX_TOKENS: ${CHUNK_MAX_TOKENS}
+      CONTEXT_BUDGET_TOKENS: ${CONTEXT_BUDGET_TOKENS}
+      ALLOWED_LINK_HOSTS: ${ALLOWED_LINK_HOSTS}
+      CORE_ENGINE: ${CORE_ENGINE}
+      AGENT_RECURSION_LIMIT: ${AGENT_RECURSION_LIMIT}
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [front, data]
+    depends_on:
+      postgres: { condition: service_healthy }
+      seaweedfs: { condition: service_healthy }
+      llm: { condition: service_healthy }
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=4)"
+      <<: *hc-timing
+
+  # ─────────────────────────────────────────────── 3 · postgres (один сервис, три базы)
+  postgres:
+    <<: *restart
+    build:
+      context: ./services/postgres
+    image: pptxgen/postgres:dev
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERPASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      LLM_DB_PASSWORD: ${LLM_DB_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d postgres"]
+      <<: *hc-timing
+
+  # ─────────────────────────────────────────────── 4 · mcp (инструменты; единственный клиент qdrant)
+  mcp:
+    <<: *restart
+    build:
+      context: .
+      dockerfile: services/mcp/Dockerfile
+    image: pptxgen/mcp:dev
+    environment:
+      ENV: ${ENV}
+      MCP_SERVICE_TOKEN: ${MCP_SERVICE_TOKEN}
+      MCP_ALLOWED_HOSTS: "mcp:*,localhost:*,127.0.0.1:*"
+      S3_ENDPOINT: http://seaweedfs:8333
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_BUCKET: ${S3_BUCKET}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_GRPC_PORT: "6334"
+      QDRANT_API_KEY: ${QDRANT_API_KEY}
+      DENSE_DIM: ${DENSE_DIM}
+      COLBERT_DIM: ${COLBERT_DIM}
+      IMAGE_BANK: ${IMAGE_BANK}
+      IMAGE_BANK_API_KEY: ${IMAGE_BANK_API_KEY}
+      IMAGE_BANK_ALLOWED_HOSTS: ${IMAGE_BANK_ALLOWED_HOSTS}
+      TOOL_TIMEOUT_S: ${TOOL_TIMEOUT_S}
+      ANTIVIRUS_MODE: ${ANTIVIRUS_MODE}
+    networks: [tools, storage, vectors, egress]
+    user: "10001:10001"
+    init: true                 # tini как PID 1: прибирает процессы soffice после таймаута
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    cap_drop: [ALL]
+    mem_limit: 3g              # clamd с базами ~1,2 ГБ, LibreOffice, позже Docling
+    cpus: 2
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      qdrant: { condition: service_healthy }
+      seaweedfs: { condition: service_healthy }
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8100/health', timeout=4)"
+      <<: *hc-timing
+      start_period: 180s       # clamd загружает базы сигнатур
+
+  # ─────────────────────────────────────────────── 5 · llm (хаб: модели, учёт, трейсы, клиент mcp)
+  llm:
+    <<: *restart
+    build:
+      context: .
+      dockerfile: services/llm/Dockerfile
+      args:                    # локальные модели векторов скачиваются при сборке
+        COLBERT_MODEL: ${COLBERT_MODEL}
+        DENSE_LOCAL_MODEL: ${LLM_PREFETCH_DENSE_MODEL}
+    image: pptxgen/llm:dev
+    environment:
+      ENV: ${ENV}
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      LLM_DB_USER: llm_user
+      LLM_DB_PASSWORD: ${LLM_DB_PASSWORD}
+      LLM_SERVICE_TOKEN: ${LLM_SERVICE_TOKEN}
+      MCP_URL: http://mcp:8100/mcp
+      MCP_SERVICE_TOKEN: ${MCP_SERVICE_TOKEN}
+      LLM_PROVIDER_MODE: ${LLM_PROVIDER_MODE}
+      LLM_TIMEOUT_S: ${LLM_TIMEOUT_S}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      ORCHESTRATOR_BASE_URL: ${ORCHESTRATOR_BASE_URL}
+      ORCHESTRATOR_MODEL: ${ORCHESTRATOR_MODEL}
+      ORCHESTRATOR_API_KEY: ${ORCHESTRATOR_API_KEY}
+      SLIDE_WRITER_BASE_URL: ${SLIDE_WRITER_BASE_URL}
+      SLIDE_WRITER_MODEL: ${SLIDE_WRITER_MODEL}
+      SLIDE_WRITER_API_KEY: ${SLIDE_WRITER_API_KEY}
+      EMBEDDINGS_BASE_URL: ${EMBEDDINGS_BASE_URL}
+      EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL}
+      EMBEDDINGS_API_KEY: ${EMBEDDINGS_API_KEY}
+      DENSE_DIM: ${DENSE_DIM}
+      COLBERT_DIM: ${COLBERT_DIM}
+      COLBERT_MODEL: ${COLBERT_MODEL}
+      JUDGE_BASE_URL: ${JUDGE_BASE_URL}
+      JUDGE_MODEL: ${JUDGE_MODEL}
+      JUDGE_API_KEY: ${JUDGE_API_KEY}
+      LANGFUSE_HOST: ${LANGFUSE_HOST}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+    networks: [data, tools, egress]
+    depends_on:
+      postgres: { condition: service_healthy }
+      mcp: { condition: service_healthy }
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8200/health', timeout=4)"
+      <<: *hc-timing
+      start_period: 120s       # загрузка локальных моделей ColBERT и dense
+
+  # ─────────────────────────────────────────────── 6 · qdrant (только в сети vectors)
+  qdrant:
+    <<: *restart
+    build:
+      context: ./services/qdrant
+    image: pptxgen/qdrant:dev
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks: [vectors]
+    healthcheck:
+      # В образе qdrant нет curl: проверка через /dev/tcp в bash.
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q 'healthz check passed' <&3"
+      <<: *hc-timing
+
+  # ─────────────────────────────────────────────── 7 · seaweedfs (S3 API)
+  seaweedfs:
+    <<: *restart
+    build:
+      context: ./services/seaweedfs
+    image: pptxgen/seaweedfs:dev
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+    volumes:
+      - seaweed_data:/data
+    ports:
+      - "127.0.0.1:8333:8333"   # браузер скачивает .pptx и PNG по подписанным ссылкам
+    networks: [front, storage]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      <<: *hc-timing

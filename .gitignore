@@ -1,0 +1,41 @@
+# секреты: единственный .env живёт только на машине
+.env
+.env.*
+!.env.example
+keys_services.csv
+*.csv.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# локальные переопределения compose (необязательные, раздел 7.3)
+docker-compose.override.yml
+
+# служебное (перенос проекта в папку на Windows)
+.sync/
+SHA256SUMS
+.stack-probe
+eval/reports/
+*.log
+.DS_Store
+Thumbs.db
+.idea/

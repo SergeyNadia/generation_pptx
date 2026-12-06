@@ -1,0 +1,4 @@
+failure-threshold: warning
+ignored:
+  # Версии пакетов apt в slim-образах не закрепляем: образы закреплены тегом.
+  - DL3008

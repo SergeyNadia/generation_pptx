@@ -1,0 +1,34 @@
+[project]
+name = "pptxgen-llm"
+version = "0.1.0"
+description = "pptxgen llm: роли моделей, бюджет, учёт расхода, токенайзеры, векторы, клиент mcp"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pptxgen-contracts",
+    "fastapi>=0.165",
+    "uvicorn[standard]>=0.55",
+    "pydantic-settings>=2.16",
+    "sqlalchemy>=2.1",
+    "alembic>=1.20",
+    "psycopg[binary]>=3.3",
+    "httpx>=0.29",
+    "langfuse>=5.3",
+    "mcp>=2.3,<3",
+    "fastembed>=0.9.1",
+    "snowballstemmer>=3.0",
+]
+
+[tool.uv]
+# Пересборка колеса при любом изменении кода: по умолчанию uv смотрит только на pyproject.toml,
+# и кэш (в том числе --mount=type=cache в Dockerfile) отдал бы старую версию пакета.
+cache-keys = [{ file = "pyproject.toml" }, { file = "**/*.py" }]
+
+[tool.uv.sources]
+pptxgen-contracts = { workspace = true }
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["llm_service"]
