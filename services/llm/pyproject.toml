@@ -16,6 +16,7 @@ dependencies = [
     "mcp>=2.3,<3",
     "fastembed>=0.9.1",
     "snowballstemmer>=3.0",
+    "redis>=6.0",
 ]
 
 [tool.uv]

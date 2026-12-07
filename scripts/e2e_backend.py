@@ -1,7 +1,7 @@
 """backend для e2e-тестов frontend (Playwright) — режим fake без llm, mcp и баз.
 
 Настоящее приложение backend (API, роутер, Security Gate, граф генерации, правка, проверки)
-с портами в памяти: MemoryRepository, хранилище файлов с HTTP-ссылками на этот же процесс,
+с портами в памяти: MemoryRepository, MemoryFileStore (файлы отдаёт сам backend),
 FakeModelClient (валидный JSON по схемам, фейковые разбор документов и рендер PNG).
 Маркеры в тексте запроса для сценариев отказа: «#budget» — исчерпан бюджет на втором
 слайде. Editor-агент сценария 2 добавляет заметки к первому слайду.
@@ -15,22 +15,17 @@ FakeModelClient (валидный JSON по схемам, фейковые ра�
 import argparse
 import base64
 import json
-import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import uvicorn
 from app.adapters.memory import FakeModelClient, MemoryFileStore, MemoryRepository
 from app.api.deps import Container
-from app.core.keys import validate_key
 from app.core.ports import BudgetExceededError, RunContext
 from app.core.pptx_builder import BuiltSlide, build_presentation
 from app.core.schemas import SlideSpec
 from app.main import create_app
 from app.settings import Settings
-from fastapi import HTTPException
-from fastapi.responses import Response
 from langgraph.checkpoint.memory import InMemorySaver
 from pptxgen_contracts.llm_api import ChatResponse, Usage
 from pydantic import SecretStr
@@ -48,19 +43,6 @@ EICAR = base64.b64decode(
 
 def pdf(body: bytes) -> bytes:
     return b"%PDF-1.7\n1 0 obj << >> stream\n" + body + b"\nendstream endobj\n%%EOF\n"
-
-
-class HttpFiles(MemoryFileStore):
-    """Подписанные ссылки — на этот же процесс (/e2e-files/…), чтобы браузер их загрузил."""
-
-    def __init__(self, base: str) -> None:
-        super().__init__()
-        self.base = base
-
-    def presign_get(self, key: str, ttl_s: int, download_name: str | None = None) -> str:
-        expires = int(time.time()) + ttl_s
-        name = f"&name={quote(download_name)}" if download_name else ""
-        return f"{self.base}/e2e-files/{quote(validate_key(key))}?expires={expires}{name}"
 
 
 class E2EModels(FakeModelClient):
@@ -89,31 +71,20 @@ def write_fixtures(target: Path) -> None:
     )
 
 
-def build(port: int) -> Any:
+def build() -> Any:
     settings = Settings(env="test", jwt_secret=SecretStr("e2e-" + "s" * 40), job_workers=2)
-    files = HttpFiles(f"http://127.0.0.1:{port}")
+    files = MemoryFileStore()
     container = Container(
         settings,
         MemoryRepository(),
         files,
         E2EModels(files),
         checkpointer=InMemorySaver(),
-        background=True,  # как в production: задача идёт в фоне, статусы — по SSE
+        background=True,  # как в production: задача идёт в фоне (очередь), статусы — по SSE
     )
-    app = create_app(settings, run_startup=False, container=container)
-
-    @app.get("/e2e-files/{key:path}", include_in_schema=False)
-    def serve(key: str, expires: int) -> Response:
-        if expires < time.time():
-            raise HTTPException(403, "ссылка истекла")
-        try:
-            data = files.get(validate_key(key))
-        except (LookupError, ValueError) as error:
-            raise HTTPException(404, "нет файла") from error
-        media = "image/png" if key.endswith(".png") else "application/octet-stream"
-        return Response(data, media_type=media)
-
-    return app
+    # .pptx и PNG отдаёт сам backend (GET /versions/{id}/file, /previews/{n}): браузер
+    # ходит только во frontend, а тот — только в backend (замечание п. 1)
+    return create_app(settings, run_startup=False, container=container)
 
 
 def main() -> None:
@@ -122,7 +93,7 @@ def main() -> None:
     parser.add_argument("--fixtures", type=Path, required=True)
     args = parser.parse_args()
     write_fixtures(args.fixtures)
-    uvicorn.run(build(args.port), host="127.0.0.1", port=args.port, log_level="warning")
+    uvicorn.run(build(), host="127.0.0.1", port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

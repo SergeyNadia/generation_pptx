@@ -33,18 +33,29 @@ class Settings(BaseSettings):
     app_db_name: str = "app"
     checkpoints_db_name: str = "checkpoints"
 
-    # ── seaweedfs (S3 API): внутренний адрес для работы, публичный — для подписи ссылок ──
+    # ── seaweedfs (S3 API): только внутренний адрес; браузер получает файлы от backend ──
     s3_endpoint: str = "http://seaweedfs:8333"
-    s3_public_endpoint: str = "http://localhost:8333"
     s3_access_key: SecretStr = SecretStr("")
     s3_secret_key: SecretStr = SecretStr("")
     s3_bucket: str = "pptxgen"
     s3_region: str = "us-east-1"
-    signed_url_ttl_s: int = 900
 
-    # ── llm ──
-    llm_url: str = "http://llm:8200"
-    llm_service_token: SecretStr = SecretStr("")
+    # ── mcp: шлюз всех операций с моделями и инструментами (backend → mcp → llm) ──
+    mcp_url: str = "http://mcp-lb:8100"
+    mcp_timeout_s: float = 300.0
+
+    # ── JWT между сервисами (Ed25519) ──
+    service_id: Literal["backend", "worker"] = "backend"  # от чьего имени подписываем вызовы
+    service_jwt_private_key: SecretStr = SecretStr("")
+    # Кому можно в /internal (запрос прав): «mcp:<открытый ключ>». Пусто — закрыто для всех.
+    trusted_service_keys: str = ""
+    authz_ttl_s: int = 30  # сколько mcp может кэшировать разрешение
+
+    # ── redis: очередь задач и общий лимит попыток входа (пусто — всё в процессе) ──
+    redis_url: SecretStr = SecretStr("")
+    queue_max_length: int = 1000  # больше задач в очереди — 503 с Retry-After
+    job_visibility_s: int = 900  # без ACK дольше — задачу забирает другой воркер
+    job_max_deliveries: int = 3
 
     # ── API, авторизация ──
     jwt_secret: SecretStr = SecretStr("")
@@ -80,7 +91,7 @@ class Settings(BaseSettings):
     # ── генерация (раздел 5.3) ──
     allowed_link_hosts: str = ""  # белый список хостов ссылок в тексте слайдов, через запятую
     pptx_template: str = ""  # путь к шаблону .pptx; пусто — встроенный шаблон python-pptx
-    job_workers: int = 2  # одновременно выполняемых задач в процессе backend
+    job_workers: int = 2  # одновременно выполняемых задач в одном воркере (потоки)
     core_engine: Literal["graph", "agent"] = "graph"  # режим по умолчанию (этап 7b)
     agent_recursion_limit: int = 100  # шаги Deep Agent: вызов модели и инструментов
 
@@ -127,31 +138,37 @@ class Settings(BaseSettings):
             password=self.app_db_password.get_secret_value(),
         )
 
-    def weak_secrets(self) -> list[str]:
+    def weak_secrets(self, issues_tokens: bool = True) -> list[str]:
         secrets = {
-            "JWT_SECRET": self.jwt_secret,
             "APP_DB_PASSWORD": self.app_db_password,
             "S3_ACCESS_KEY": self.s3_access_key,
             "S3_SECRET_KEY": self.s3_secret_key,
-            "LLM_SERVICE_TOKEN": self.llm_service_token,
         }
         weak = [name for name, value in secrets.items() if _is_placeholder(value)]
         jwt_value = self.jwt_secret.get_secret_value()
-        if "JWT_SECRET" not in weak and len(jwt_value) < MIN_JWT_SECRET_LENGTH:
-            weak.append("JWT_SECRET")
+        if issues_tokens and (
+            _is_placeholder(self.jwt_secret) or len(jwt_value) < MIN_JWT_SECRET_LENGTH
+        ):
+            weak.insert(0, "JWT_SECRET")
         api_key = self.service_access_key.get_secret_value()
         if api_key and (_is_placeholder(self.service_access_key) or len(api_key) < 32):
             weak.append("SERVICE_ACCESS_KEY")
         return weak
 
-    def check_secrets(self) -> list[str]:
+    def check_secrets(self, issues_tokens: bool = True) -> list[str]:
         """prod: отказ при слабых секретах, dev/test: предупреждение.
 
-        Пустой JWT_SECRET — отказ всегда.
+        Пустой JWT_SECRET у API — отказ всегда (воркер токены пользователей не выдаёт).
+        Без закрытого ключа сервиса — отказ всегда: mcp не примет ни одного вызова.
         """
-        if not self.jwt_secret.get_secret_value():
+        if issues_tokens and not self.jwt_secret.get_secret_value():
             raise RuntimeError("JWT_SECRET не задан: без него токены можно подделать")
-        weak = self.weak_secrets()
+        if not self.service_jwt_private_key.get_secret_value():
+            raise RuntimeError(
+                "SERVICE_JWT_PRIVATE_KEY не задан: сгенерируйте ключи — "
+                "python scripts/gen_service_keys.py"
+            )
+        weak = self.weak_secrets(issues_tokens)
         if weak and self.env == "prod":
             raise RuntimeError(f"слабые секреты в prod: {', '.join(weak)}")
         if weak:

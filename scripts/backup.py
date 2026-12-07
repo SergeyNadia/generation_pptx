@@ -9,9 +9,11 @@
 - Qdrant: снимок коллекции chunks — через mcp (только он знает ключ Qdrant, раздел 2.4);
 - SeaweedFS: каталог тома /data — tar внутри контейнера seaweedfs.
 
-На время копии останавливаются frontend, backend и llm: новых записей нет ни в базах,
-ни в S3, ни в Qdrant, поэтому три хранилища согласованы между собой. mcp, postgres,
-qdrant и seaweedfs продолжают работать. Сервисы запускаются обратно и при ошибке.
+На время копии останавливаются frontend, backend, worker и llm: новых записей нет ни в базах,
+ни в S3, ни в Qdrant (mcp пишет только по вызовам backend и worker), поэтому три хранилища
+согласованы между собой. mcp, postgres, qdrant, seaweedfs и redis продолжают работать.
+Сервисы запускаются обратно и при ошибке. Очередь Redis в копию не входит: состояние задач —
+в Postgres, задачу из потерянной очереди продолжает POST /jobs/{id}/resume.
 Секреты в копию не попадают (.env хранится отдельно), но данные пользователей — да:
 каталог backups/ не коммитится и должен храниться как персональные данные.
 """
@@ -28,7 +30,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 DATABASES = ("app", "checkpoints", "llm")
-WRITERS = ("frontend", "backend", "llm")
+WRITERS = ("frontend", "backend", "worker", "llm")
 COMPOSE = ("docker", "compose")
 FORMAT_VERSION = 1
 

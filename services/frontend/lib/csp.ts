@@ -2,23 +2,13 @@
  * Заголовки безопасности страниц (этап 12, OWASP A05/A03): CSP с nonce на каждый запрос,
  * запрет встраивания во фреймы, nosniff, строгий Referrer-Policy.
  *
- * Картинки превью идут по подписанным ссылкам прямо из S3 (S3_PUBLIC_ENDPOINT), поэтому
- * его origin добавляется в img-src. Переменная читается на сервере при запросе.
+ * Браузер ходит только на свой origin (замечание преподавателя, п. 1: frontend связан только
+ * с backend): превью и .pptx отдаёт backend через BFF /api/backend, хранилище S3 наружу не
+ * видно. Поэтому в img-src и connect-src — только 'self'.
  */
 
-export function originOf(url: string | undefined): string | null {
-  if (!url) return null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return parsed.origin;
-  } catch {
-    return null;
-  }
-}
-
-export function buildCsp(nonce: string, imageOrigins: string[], dev: boolean): string {
-  const images = ["'self'", "data:", "blob:", ...imageOrigins].join(" ");
+export function buildCsp(nonce: string, dev: boolean): string {
+  const images = ["'self'", "data:", "blob:"].join(" ");
   return [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${dev ? " 'unsafe-eval'" : ""}`,

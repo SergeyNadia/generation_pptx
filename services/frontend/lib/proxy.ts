@@ -1,7 +1,8 @@
 /**
  * BFF-прокси frontend → backend (этап 10).
  *
- * Браузер ходит только на свой origin (`/api/backend/...`), JWT лежит в httpOnly-cookie и
+ * Браузер ходит только на свой origin (`/api/backend/...`), а frontend — только в backend
+ * (замечание преподавателя, п. 1): файлы и превью тоже идут этим путём. JWT лежит в httpOnly-cookie и
  * недоступен JavaScript страницы. Сервер Next.js подставляет его в заголовок Authorization
  * и пересылает запрос во внутренний адрес backend (сеть front). Поэтому не нужен CORS,
  * а токен не крадётся через XSS. Пересылаются только разрешённые разделы API.
@@ -11,8 +12,23 @@ export const SESSION_COOKIE = "pptxgen_session";
 export const CSRF_HEADER = "x-pptxgen-request";
 const ALLOWED_ROOTS = new Set(["auth", "jobs", "presentations", "versions"]);
 const SEGMENT = /^[A-Za-z0-9_-]{1,64}$/;
-const FORWARDED_REQUEST_HEADERS = ["content-type", "content-length", "accept", "last-event-id"];
-const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control", "x-accel-buffering"];
+const FORWARDED_REQUEST_HEADERS = [
+  "content-type",
+  "content-length",
+  "accept",
+  "last-event-id",
+  "if-none-match",
+];
+// Превью и .pptx отдаёт backend (подписанных ссылок на S3 больше нет): нужны кэш и имя файла.
+const FORWARDED_RESPONSE_HEADERS = [
+  "content-type",
+  "content-length",
+  "content-disposition",
+  "cache-control",
+  "etag",
+  "x-accel-buffering",
+  "retry-after",
+];
 
 export function backendBase(env: Record<string, string | undefined> = process.env): string {
   const value = (env.BACKEND_INTERNAL_URL ?? "").trim();

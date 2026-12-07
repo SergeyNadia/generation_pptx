@@ -1,7 +1,12 @@
-"""Зависимости API: контейнер портов и текущий владелец (JWT или ключ сервиса, режим B)."""
+"""Зависимости API: контейнер портов и текущий владелец (JWT или ключ сервиса, режим B).
+
+Задачи выполняет очередь (замечание п. 5): в production — Redis Streams и сервис worker,
+в тестах — сразу в том же потоке (InlineQueue), в e2e-backend — пул потоков (ThreadQueue).
+"""
 
 import hmac
 import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,7 +15,8 @@ from typing import Annotated, Any
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.core.agent import AgentEngine, ModelFactory, llm_chat_model
+from app.core.agent import AgentEngine, ModelFactory, gateway_chat_model
+from app.core.authz import AccessPolicy
 from app.core.chunking import ChunkingConfig
 from app.core.context import ContextBuilder
 from app.core.edit_service import EditConfig, EditService
@@ -19,17 +25,13 @@ from app.core.generation import GenerationConfig, Generator
 from app.core.ingest import DocumentPipeline
 from app.core.jobs import JobService
 from app.core.ports import FileStore, JobRecord, ModelClient, Repository
+from app.core.prompt_store import PromptStore
 from app.core.quality import QualityConfig
-from app.core.runner import (
-    RUNNABLE_SCENARIOS,
-    InlineExecutor,
-    JobExecutor,
-    JobRunner,
-    RunnerConfig,
-)
+from app.core.queue import InlineQueue, JobQueue, ThreadQueue
+from app.core.runner import RUNNABLE_SCENARIOS, JobRunner, RunnerConfig
 from app.security.auth import InvalidTokenError, TokenClaims, decode_token
 from app.security.gate import GateLimits
-from app.security.ratelimit import RateLimiter
+from app.security.ratelimit import Limiter, RateLimiter
 from app.settings import Settings
 
 
@@ -42,19 +44,38 @@ class Container:
     files: FileStore
     models: ModelClient
     checkpointer: Any = None  # PostgresSaver (база checkpoints); в тестах — InMemorySaver
-    background: bool = False  # True — задачи в фоновых потоках, False — сразу (тесты)
+    background: bool = False  # True — пул потоков в процессе (e2e), False — сразу (тесты)
     autostart: bool = True  # False — задачи остаются queued (тесты API без генерации)
-    agent_model: ModelFactory | None = None  # модель Deep Agent; None — orchestrator через llm
-    _executor: "JobExecutor | InlineExecutor | None" = field(default=None, init=False, repr=False)
-    _login_limiter: RateLimiter | None = field(default=None, init=False, repr=False)
+    agent_model: ModelFactory | None = None  # модель Deep Agent; None — orchestrator через mcp
+    queue: JobQueue | None = None  # Redis Streams в production (main.py)
+    limiter: Limiter | None = None  # RedisRateLimiter в production: общий для реплик
+    _login_limiter: Limiter | None = field(default=None, init=False, repr=False)
+    _prompts: PromptStore | None = field(default=None, init=False, repr=False)
 
     @property
-    def login_limiter(self) -> RateLimiter:
+    def login_limiter(self) -> Limiter:
         if self._login_limiter is None:
-            self._login_limiter = RateLimiter(
+            self._login_limiter = self.limiter or RateLimiter(
                 self.settings.login_max_attempts, self.settings.login_window_s
             )
         return self._login_limiter
+
+    @property
+    def prompts(self) -> PromptStore:
+        """Промпты из Langfuse через mcp; кэш процесса общий для всех задач контейнера."""
+        if self._prompts is None:
+            self._prompts = PromptStore(self.models)
+        return self._prompts
+
+    @property
+    def policy(self) -> AccessPolicy:
+        """Ответы на запросы прав от mcp (замечание п. 3)."""
+        return AccessPolicy(
+            self.repo,
+            self.settings.budget_usd,
+            self.settings.authz_ttl_s,
+            service_owners=bool(self.settings.service_access_key.get_secret_value()),
+        )
 
     @property
     def jobs(self) -> JobService:
@@ -87,7 +108,9 @@ class Container:
             allowed_link_hosts=cfg.allowed_link_host_set,
             template=Path(cfg.pptx_template) if cfg.pptx_template else None,
         )
-        return Generator(self.repo, self.files, self.models, self.documents, self.context, config)
+        return Generator(
+            self.repo, self.files, self.models, self.documents, self.context, config, self.prompts
+        )
 
     def runner(self) -> JobRunner:
         config = RunnerConfig(
@@ -96,9 +119,7 @@ class Container:
             budget_usd=self.settings.budget_usd,
         )
         generator = self.generator
-        model = self.agent_model or llm_chat_model(
-            self.settings.llm_url, self.settings.llm_service_token.get_secret_value()
-        )
+        model = self.agent_model or gateway_chat_model(self.settings)
         agent = AgentEngine(generator, model, self.settings.agent_recursion_limit)
         return JobRunner(
             self.repo,
@@ -118,22 +139,27 @@ class Container:
             max_slides=self.settings.max_slides,
             allowed_link_hosts=self.settings.allowed_link_host_set,
         )
-        return EditService(self.repo, self.files, self.models, config)
+        return EditService(self.repo, self.files, self.models, config, self.prompts)
+
+    def run_job(self, owner_id: str, job_id: uuid.UUID) -> JobRecord:
+        return self.runner().run(owner_id, job_id)
 
     @property
-    def executor(self) -> JobExecutor | InlineExecutor:
-        if self._executor is None:
-            self._executor = (
-                JobExecutor(self.runner, self.settings.job_workers)
+    def jobs_queue(self) -> JobQueue:
+        if self.queue is None:
+            self.queue = (
+                ThreadQueue(self.run_job, self.settings.job_workers)
                 if self.background
-                else InlineExecutor(self.runner)
+                else InlineQueue(self.run_job)
             )
-        return self._executor
+        return self.queue
 
     def start_job(self, job: JobRecord) -> None:
-        """Сценарии 1, 2 и 3 запускаются сразу после роутера (статус queued)."""
+        """Сценарии 1, 2 и 3 ставятся в очередь сразу после роутера (статус queued).
+
+        Очередь переполнена — QueueFullError (API отвечает 503), задача остаётся queued."""
         if self.autostart and job.status == "queued" and job.scenario in RUNNABLE_SCENARIOS:
-            self.executor.submit(job.owner_id, job.id)
+            self.jobs_queue.submit(job.owner_id, job.id)
 
     @property
     def context(self) -> ContextBuilder:

@@ -167,13 +167,11 @@ class RollbackIn(BaseModel):
 
 
 class LinkOut(BaseModel):
-    url: str
-    expires_in: int
+    url: str  # путь на backend (через BFF frontend: /api/backend + url)
 
 
 class PreviewsOut(BaseModel):
-    urls: list[str]  # PNG по слайдам, по порядку; подписанные ссылки с ограниченным сроком
-    expires_in: int
+    urls: list[str]  # пути PNG по слайдам на backend, по порядку
 
 
 class EditIn(BaseModel):

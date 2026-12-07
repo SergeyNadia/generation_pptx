@@ -58,6 +58,22 @@ describe("заголовки", () => {
     expect(result.get("set-cookie")).toBeNull();
     expect(result.get("server")).toBeNull();
   });
+
+  it("файлы от backend: имя, кэш и ETag доходят до браузера (S3 наружу не виден)", () => {
+    const result = forwardResponseHeaders(
+      new Headers({
+        "content-type": "image/png",
+        "content-disposition": "attachment; filename=\"deck.pptx\"",
+        "cache-control": "private, max-age=86400, immutable",
+        etag: '"v1-1"',
+      }),
+    );
+    expect(result.get("content-disposition")).toContain("deck.pptx");
+    expect(result.get("etag")).toBe('"v1-1"');
+    expect(result.get("cache-control")).toContain("immutable");
+    const request = forwardRequestHeaders(new Headers({ "if-none-match": '"v1-1"' }), "jwt");
+    expect(request.get("if-none-match")).toBe('"v1-1"');
+  });
 });
 
 describe("CSRF и cookie", () => {

@@ -11,15 +11,14 @@ import json
 import math
 import re
 import threading
-import time
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
-from urllib.parse import quote
 
 from pptxgen_contracts.fake_schema import Hints, instance
+from pptxgen_contracts.gateway_api import PromptOut
 from pptxgen_contracts.llm_api import (
     ChatResponse,
     DatasetItemIn,
@@ -375,11 +374,6 @@ class MemoryFileStore:
     def delete(self, key: str) -> None:
         self.objects.pop(validate_key(key), None)
 
-    def presign_get(self, key: str, ttl_s: int, download_name: str | None = None) -> str:
-        expires = int(time.time()) + ttl_s
-        name = f"&name={quote(download_name)}" if download_name else ""
-        return f"memory://{self.bucket}/{validate_key(key)}?expires={expires}{name}"
-
 
 # EICAR хранится в base64, чтобы антивирус на машине разработчика не удалял исходник.
 _EICAR = base64.b64decode(
@@ -411,6 +405,7 @@ class FakeModelClient:
         self.index: dict[tuple[str, str], dict[str, IndexChunk]] = {}
         self.scored: list[tuple[str, str, float]] = []
         self.datasets: dict[str, dict[str, DatasetItemIn]] = {}
+        self.prompts: dict[str, str] = {}  # «Langfuse»: имя промпта → текст production
 
     def embed(self, ctx: RunContext, texts: list[str], mode: str = "document") -> list[list[float]]:
         self.calls.append((ctx.step, "embed", {"count": len(texts), "mode": mode}))
@@ -540,8 +535,9 @@ class FakeModelClient:
         tools: list[dict[str, Any]] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        prompt: dict[str, Any] | None = None,
     ) -> ChatResponse:
-        self.calls.append((ctx.step, f"chat:{role}", {"messages": messages}))
+        self.calls.append((ctx.step, f"chat:{role}", {"messages": messages, "prompt": prompt}))
         if response_schema is None:
             return ChatResponse(content=f"[fake:{role}]", model=f"fake/{role}", usage=Usage())
         # как llm в режиме fake: минимальный валидный по схеме ответ, число слайдов — из запроса
@@ -549,7 +545,14 @@ class FakeModelClient:
         content = json.dumps(instance(response_schema, Hints(request)), ensure_ascii=False)
         return ChatResponse(content=content, model=f"fake/{role}", usage=Usage())
 
-    def count_tokens(self, role: str, texts: list[str]) -> list[int]:
+    def get_prompt(self, ctx: RunContext, name: str) -> PromptOut | None:
+        """Промпты из «Langfuse» фейка: prompts[имя] = текст (тесты); иначе встроенные."""
+        text = self.prompts.get(name)
+        if text is None:
+            return None
+        return PromptOut(found=True, name=name, text=text, version=1, label="production")
+
+    def count_tokens(self, ctx: RunContext, role: str, texts: list[str]) -> list[int]:
         return [max(1, len(text) // 3) if text else 0 for text in texts]
 
     def usage(self, ctx: RunContext) -> UsageSummary:

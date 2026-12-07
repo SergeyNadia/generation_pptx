@@ -2,9 +2,10 @@
 
 Самостоятельный скрипт (без импорта app): deepeval требует click<8.4 и не ставится в общий
 venv backend. Вход — JSON в stdin: {"samples": [...], "endpoint": {"base_url", "headers"}};
-токен llm — в переменной окружения EVAL_LLM_TOKEN (не в argv и не в stdin-логах).
+JWT для mcp (право eval, до 5 минут) — в переменной окружения EVAL_LLM_TOKEN
+(не в argv и не в stdin-логах).
 Выход — JSON в stdout: {"scores": {...}, "errors": [...]}.
-Модель-судья для обоих фреймворков — роль judge через OpenAI-совместимый вход llm.
+Модель-судья для обоих фреймворков — роль judge через OpenAI-совместимый шлюз mcp.
 
 API проверены на ragas 0.4.4 и deepeval 4.3.7.
 """

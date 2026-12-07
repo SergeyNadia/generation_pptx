@@ -22,7 +22,7 @@ class Models(FakeModelClient):
         self.searched.append({"owner": ctx.owner_id, "job": job_id, "query": query, **kw})
         return self.hits
 
-    def count_tokens(self, role: str, texts: list[str]) -> list[int]:
+    def count_tokens(self, ctx: Any, role: str, texts: list[str]) -> list[int]:
         assert role == "slide-writer"
         return [len(t.split()) for t in texts]
 

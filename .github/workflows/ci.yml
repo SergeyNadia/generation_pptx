@@ -73,7 +73,7 @@ jobs:
       - run: uv run pytest -m integration
       - name: логи при ошибке
         if: failure()
-        run: for c in pptxgen-test-pg pptxgen-test-qdrant pptxgen-test-s3; do docker logs --tail=100 $c; done
+        run: for c in pptxgen-test-pg pptxgen-test-qdrant pptxgen-test-s3 pptxgen-test-redis; do docker logs --tail=100 $c; done
 
   frontend:
     runs-on: ubuntu-latest
@@ -135,23 +135,23 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   stack:
-    # Критерий готовности каждого этапа: семь сервисов healthy и сети по матрице 3.5.
+    # Критерий готовности: все сервисы и реплики healthy, сети, балансировщики, JWT, ACL Redis.
     needs: [lint, unit, integration, frontend, security]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - name: .env из шаблона (режим fake, без ключей)
-        run: cp .env.example .env
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: .env из шаблона (режим fake), ключи JWT сервисов и пароли — случайные
+        run: uv run --frozen --package pptxgen-contracts python scripts/gen_service_keys.py
       - name: docker compose up
         run: docker compose up -d --build --wait --wait-timeout 600
       - name: проверка стека
         run: python3 scripts/check_stack.py
       - name: данные переживают down/up
         run: python3 scripts/check_stack.py --persistence full
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: ${{ env.UV_VERSION }}
       - name: нагрузка (режим fake)
         run: |
           uv sync --frozen

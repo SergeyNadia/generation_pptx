@@ -317,8 +317,10 @@ def test_presentation_versions_rollback_and_download(
     assert rolled["current_version_id"] == str(deck["v1"])
     assert [v["is_current"] for v in rolled["versions"]] == [True, False]
     link = api.client.get(f"/versions/{deck['v1']}/download", headers=alice).json()
-    assert link["expires_in"] == api.container.settings.signed_url_ttl_s
-    assert "v1.pptx" in link["url"]
+    assert link == {"url": f"/versions/{deck['v1']}/file"}
+    response = api.client.get(link["url"], headers=alice)
+    assert response.status_code == 200
+    assert "v1.pptx" in response.headers["content-disposition"]
 
 
 # ---------------------------------------------------------------- изоляция по owner_id (IDOR)
@@ -342,6 +344,8 @@ def idor_requests(job: str, deck: dict[str, Any]) -> list[tuple[str, str, dict[s
             {"version_id": str(deck["v1"])},
         ),
         ("GET", f"/versions/{deck['v1']}/download", None),
+        ("GET", f"/versions/{deck['v1']}/file", None),
+        ("GET", f"/versions/{deck['v1']}/previews/1", None),
     ]
 
 

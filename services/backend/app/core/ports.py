@@ -3,7 +3,7 @@
 Ядро зависит только от этих интерфейсов. Реализации лежат в app/adapters:
 - Repository: SqlRepository (Postgres) и MemoryRepository (фейк для тестов и режима C);
 - FileStore: S3FileStore (SeaweedFS) и MemoryFileStore;
-- ModelClient: HttpModelClient (llm, этап 3) и FakeModelClient.
+- ModelClient: McpModelClient (шлюз mcp) и FakeModelClient.
 Одни и те же контрактные тесты проходят и фейк, и настоящую реализацию.
 
 Все методы Repository принимают owner_id и не видят чужих данных: get → None, update → NotFound.
@@ -15,6 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
+from pptxgen_contracts.gateway_api import PromptOut
 from pptxgen_contracts.llm_api import (
     ChatResponse,
     DatasetItemIn,
@@ -199,7 +200,7 @@ DOCUMENT_UPDATABLE = frozenset({"status", "reject_reason", "parsed_key", "langua
 
 @dataclass(frozen=True)
 class RunContext:
-    """Контекст запуска: передаётся в llm с каждым вызовом (раздел 3.3, 4.1 п. 8)."""
+    """Контекст запуска: уходит в mcp в JWT с каждым вызовом (раздел 3.3, 4.1 п. 8)."""
 
     owner_id: str
     run_id: uuid.UUID
@@ -286,7 +287,6 @@ class FileStore(Protocol):
     def get(self, key: str) -> bytes: ...
     def exists(self, key: str) -> bool: ...
     def delete(self, key: str) -> None: ...
-    def presign_get(self, key: str, ttl_s: int, download_name: str | None = None) -> str: ...
 
 
 class BudgetExceededError(Exception):
@@ -303,7 +303,9 @@ class ModelServiceError(Exception):
 
 
 class ModelClient(Protocol):
-    """Все обращения к моделям, инструментам, поиску и трейсам — через llm (раздел 3.7).
+    """Все обращения к моделям, инструментам, поиску, промптам и трейсам — через mcp
+    (замечания преподавателя, п. 2): backend → mcp → llm. Права на каждую операцию mcp
+    спрашивает у backend (/internal/authz/check), бюджет запуска передаёт в llm сам.
 
     Модель выбирается только по роли; base_url, модель и ключ знает llm.
     """
@@ -319,15 +321,20 @@ class ModelClient(Protocol):
         tools: list[dict[str, Any]] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        prompt: dict[str, Any] | None = None,
     ) -> ChatResponse: ...
 
     def call_tool(
         self, ctx: RunContext, name: str, arguments: dict[str, Any]
     ) -> dict[str, Any]: ...
 
-    def count_tokens(self, role: str, texts: list[str]) -> list[int]: ...
+    def count_tokens(self, ctx: RunContext, role: str, texts: list[str]) -> list[int]: ...
 
-    # Векторы и поиск (этап 5): backend передаёт тексты, llm считает векторы, mcp пишет в Qdrant.
+    # Промпты из Langfuse (замечание п. 7): None — промпта нет, берётся встроенный текст.
+    def get_prompt(self, ctx: RunContext, name: str) -> PromptOut | None: ...
+
+    # Векторы и поиск: backend передаёт тексты, ретривер mcp считает векторы через llm и
+    # работает с Qdrant (замечание п. 8).
     def embed(
         self, ctx: RunContext, texts: list[str], mode: str = "document"
     ) -> list[list[float]]: ...

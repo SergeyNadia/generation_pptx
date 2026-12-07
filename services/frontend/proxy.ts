@@ -1,12 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { buildCsp, originOf, STATIC_SECURITY_HEADERS } from "./lib/csp";
+import { buildCsp, STATIC_SECURITY_HEADERS } from "./lib/csp";
 
 /** Next.js 16 Proxy (бывший middleware): CSP с nonce и заголовки безопасности для страниц. */
 export function proxy(request: NextRequest) {
   const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
-  const s3 = originOf(process.env.S3_PUBLIC_ENDPOINT);
-  const csp = buildCsp(nonce, s3 ? [s3] : [], process.env.NODE_ENV === "development");
+  const csp = buildCsp(nonce, process.env.NODE_ENV === "development");
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-nonce", nonce);
   requestHeaders.set("Content-Security-Policy", csp);

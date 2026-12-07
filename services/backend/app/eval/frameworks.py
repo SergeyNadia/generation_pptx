@@ -2,7 +2,7 @@
 
 Фреймворки работают в отдельном venv (`EVAL_PYTHON`, по умолчанию /opt/evalvenv) через
 воркер `frameworks_worker.py`: deepeval несовместим по зависимостям с общим lock.
-Модель-судья у обоих — роль `judge` через OpenAI-совместимый вход llm: backend по-прежнему
+Модель-судья у обоих — роль `judge` через OpenAI-совместимый шлюз mcp: backend по-прежнему
 без ключей провайдера и без интернета.
 """
 
@@ -28,7 +28,7 @@ class RagSample:
 
 @dataclass(frozen=True)
 class JudgeEndpoint:
-    base_url: str  # …/v1 сервиса llm
+    base_url: str  # …/v1 шлюза mcp (OpenAI-совместимый)
     token: str
     headers: dict[str, str] = field(default_factory=dict)
 

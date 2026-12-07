@@ -1,7 +1,8 @@
 name: nightly-eval
 
 # Оценка качества на настоящих моделях (раздел 10.1): кейсы и атаки, graph и agent, судья,
-# RAGAS и DeepEval; оценки и датасеты — в Langfuse. Нужны секреты репозитория:
+# RAGAS и DeepEval; оценки и датасеты — в Langfuse. Затем автоисправление промпта
+# slide-writer через mcp (замечание п. 7): кандидат → прогон → production, если лучше. Нужны секреты репозитория:
 # OPENROUTER_API_KEY, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY. Тратит деньги — по расписанию
 # раз в сутки и вручную; на pull request не запускается. Модели ролей — переменные
 # репозитория (Settings → Variables): ORCHESTRATOR_MODEL, SLIDE_WRITER_MODEL, EMBEDDINGS_MODEL,
@@ -29,6 +30,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.13"
       - name: .env для реальных моделей (значения секретов в лог не выводятся)
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -39,7 +43,7 @@ jobs:
           EMBEDDINGS_MODEL: ${{ vars.EMBEDDINGS_MODEL }}
           JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
         run: |
-          cp .env.example .env
+          uv run --frozen --package pptxgen-contracts python scripts/gen_service_keys.py
           python3 scripts/set_env.py .env OPENROUTER_API_KEY LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY \
             ORCHESTRATOR_MODEL SLIDE_WRITER_MODEL EMBEDDINGS_MODEL JUDGE_MODEL \
             LLM_PROVIDER_MODE=real EVAL_FRAMEWORKS=true
@@ -51,16 +55,21 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.frameworks }}" = "true" ]; then
             args="--frameworks"
           fi
+          make prompts-push
           make eval-stack ARGS="$args"
+      - name: автоисправление промпта slide-writer (mcp + Langfuse)
+        run: make autofix PROMPT=slide-writer.system
       - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: eval-report
-          path: eval/reports/stack
+          path: |
+            eval/reports/stack
+            eval/reports/autofix
           if-no-files-found: ignore
       - name: логи при ошибке
         if: failure()
-        run: docker compose logs --no-color --tail=200 backend llm
+        run: docker compose logs --no-color --tail=200 backend worker mcp llm
       - name: остановка
         if: always()
         run: docker compose down -v

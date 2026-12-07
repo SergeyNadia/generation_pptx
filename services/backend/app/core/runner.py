@@ -9,8 +9,6 @@ budget_exceeded, invalid_json, no_usable_documents, recursion_limit, timeout, к
 import logging
 import time
 import uuid
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -192,7 +190,7 @@ def error_code(error: Exception) -> str:
 
 
 def _openai_error_code(error: Exception) -> str | None:
-    """Ошибки клиента OpenAI (модель Deep Agent ходит в llm через /v1/chat/completions)."""
+    """Ошибки клиента OpenAI (модель Deep Agent ходит в шлюз mcp /v1/chat/completions)."""
     module = type(error).__module__
     if not module.startswith("openai"):
         return None
@@ -201,6 +199,8 @@ def _openai_error_code(error: Exception) -> str | None:
     code = body.get("code") if isinstance(body, dict) else None
     if status == 402 or code == "budget_exceeded":
         return "budget_exceeded"
+    if status == 403 or code == "forbidden":
+        return "forbidden"
     if isinstance(code, str) and code:
         return code
     return "llm_unavailable"
@@ -210,34 +210,3 @@ def error_message(code: str, error: Exception) -> str:
     if code == "internal_error":
         return ERROR_TEXT[code]
     return str(error)[:500] or ERROR_TEXT.get(code, code)
-
-
-class JobExecutor:
-    """Запуск задач в фоне внутри процесса backend. [Допущение] Очереди нет: после
-    перезапуска незавершённые задачи продолжаются с чекпоинта (resume_pending)."""
-
-    def __init__(self, runner_factory: Callable[[], JobRunner], workers: int = 2) -> None:
-        self.runner_factory = runner_factory
-        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="job")
-
-    def submit(self, owner_id: str, job_id: uuid.UUID) -> Future[JobRecord]:
-        return self.pool.submit(self.runner_factory().run, owner_id, job_id)
-
-    def shutdown(self) -> None:
-        self.pool.shutdown(wait=False, cancel_futures=True)
-
-
-class InlineExecutor:
-    """Синхронный запуск — для тестов и режима без фоновых потоков."""
-
-    def __init__(self, runner_factory: Callable[[], JobRunner]) -> None:
-        self.runner_factory = runner_factory
-        self.results: list[JobRecord] = []
-
-    def submit(self, owner_id: str, job_id: uuid.UUID) -> JobRecord:
-        result = self.runner_factory().run(owner_id, job_id)
-        self.results.append(result)
-        return result
-
-    def shutdown(self) -> None:
-        return None

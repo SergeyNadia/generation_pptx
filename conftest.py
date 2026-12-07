@@ -6,9 +6,9 @@
 на сервере из TEST_PG_ADMIN_DSN. Указывайте только отдельный тестовый сервер.
 
     TEST_PG_ADMIN_DSN="host=127.0.0.1 port=5432 user=postgres password=... dbname=postgres"
-    TEST_S3_ENDPOINT=http://127.0.0.1:8333  TEST_S3_PUBLIC_ENDPOINT=http://localhost:8333
-    TEST_S3_ACCESS_KEY=...  TEST_S3_SECRET_KEY=...
+    TEST_S3_ENDPOINT=http://127.0.0.1:8333  TEST_S3_ACCESS_KEY=...  TEST_S3_SECRET_KEY=...
     TEST_QDRANT_URL=http://127.0.0.1:6333  TEST_QDRANT_API_KEY=...
+    TEST_REDIS_URL=redis://127.0.0.1:6379/0   (база очищается перед тестом)
 """
 
 import os
@@ -39,7 +39,6 @@ class PgServer:
 @dataclass(frozen=True)
 class S3Server:
     endpoint: str
-    public_endpoint: str
     access_key: str
     secret_key: str
 
@@ -109,7 +108,6 @@ def s3() -> S3Server:
     env = _require("TEST_S3_ENDPOINT", "TEST_S3_ACCESS_KEY", "TEST_S3_SECRET_KEY")
     return S3Server(
         endpoint=env["TEST_S3_ENDPOINT"],
-        public_endpoint=os.environ.get("TEST_S3_PUBLIC_ENDPOINT") or env["TEST_S3_ENDPOINT"],
         access_key=env["TEST_S3_ACCESS_KEY"],
         secret_key=env["TEST_S3_SECRET_KEY"],
     )
@@ -119,3 +117,15 @@ def s3() -> S3Server:
 def qdrant() -> QdrantServer:
     env = _require("TEST_QDRANT_URL", "TEST_QDRANT_API_KEY")
     return QdrantServer(url=env["TEST_QDRANT_URL"], api_key=env["TEST_QDRANT_API_KEY"])
+
+
+@pytest.fixture
+def redis_url() -> str:
+    """Тестовый Redis (очередь задач, лимит входа, кэш). База очищается перед тестом."""
+    env = _require("TEST_REDIS_URL")
+    import redis
+
+    client = redis.Redis.from_url(env["TEST_REDIS_URL"])
+    client.flushdb()
+    client.close()
+    return env["TEST_REDIS_URL"]

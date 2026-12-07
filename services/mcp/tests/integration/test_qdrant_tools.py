@@ -1,4 +1,5 @@
-"""Этапы 4–5, интеграция: index_chunks и search_chunks через MCP на настоящем Qdrant.
+"""Операции Qdrant ретривера mcp на настоящем Qdrant (наружу они не торчат: только через
+инструменты index_chunks и retrieve, где owner_id берётся из JWT).
 
 search_chunks не отдаёт чужие owner_id и точки других задач; повторная запись идемпотентна;
 ColBERT-матрица принимается и списком, и в float16 base64; четыре стратегии поиска.
@@ -6,12 +7,13 @@ ColBERT-матрица принимается и списком, и в float16 b
 
 import uuid
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from mcp import Client
 from mcp_service.qdrant_store import CollectionSpec, ensure_collection, make_client
-from mcp_service.server import ServiceState, build_server
+from mcp_service.qdrant_tools import delete_chunks, index_chunks, search_chunks
+from mcp_service.server import EXPECTED_ERRORS, ServiceState
 from pptxgen_contracts.vectors import encode_matrix
 
 pytestmark = pytest.mark.integration
@@ -43,9 +45,21 @@ async def state(qdrant: Any) -> AsyncIterator[ServiceState]:
     await client.close()
 
 
+OPERATIONS = {
+    "index_chunks": index_chunks,
+    "search_chunks": search_chunks,
+    "delete_chunks": delete_chunks,
+}
+
+
 async def call(state: ServiceState, name: str, args: dict[str, Any]) -> Any:
-    async with Client(build_server(state)) as client:
-        return await client.call_tool(name, args)
+    """Результат в форме ответа инструмента: structured_content или is_error с текстом."""
+    try:
+        result = await OPERATIONS[name](state.qdrant, state.spec, **args)  # type: ignore[operator]
+    except EXPECTED_ERRORS as error:
+        content = [SimpleNamespace(text=f"{type(error).__name__}: {error}")]
+        return SimpleNamespace(structured_content=None, is_error=True, content=content)
+    return SimpleNamespace(structured_content=result, is_error=False, content=[])
 
 
 def query(job: str) -> dict[str, Any]:

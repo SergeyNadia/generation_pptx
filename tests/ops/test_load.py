@@ -43,9 +43,7 @@ def free_port() -> int:
 @pytest.fixture(scope="module")
 def server() -> Iterator[str]:
     port = free_port()
-    config = uvicorn.Config(
-        e2e_backend.build(port), host="127.0.0.1", port=port, log_level="warning"
-    )
+    config = uvicorn.Config(e2e_backend.build(), host="127.0.0.1", port=port, log_level="warning")
     instance = uvicorn.Server(config)
     thread = threading.Thread(target=instance.run, daemon=True)
     thread.start()

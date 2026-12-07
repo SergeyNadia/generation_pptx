@@ -1,7 +1,9 @@
-"""Этап 3: llm-сервис на моке провайдера (httpx.MockTransport), без сети и Postgres."""
+"""llm-сервис на моке провайдера (httpx.MockTransport), без сети и Postgres.
+
+Вызывает llm только mcp: JWT (iss=mcp, aud=llm, scope llm), контекст запуска — в токене.
+"""
 
 import json
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -12,23 +14,24 @@ import pytest
 from fastapi.testclient import TestClient
 from llm_service.main import create_app
 from llm_service.provider import FakeProvider, HttpProvider
-from llm_service.roles import build_roles
+from llm_service.roles import build_pools, build_roles
 from llm_service.service import LlmService
 from llm_service.settings import Settings
-from llm_service.tools import LocalToolCaller
 from llm_service.tracing import MemoryTracer
 from llm_service.usage import MemoryUsageStore, UsageEntry
-from mcp_service.server import ServiceState, build_server
-from mcp_service.storage import MemoryStorage
+from pptxgen_contracts.testing import auth, trusted
 from pydantic import SecretStr
 
-TOKEN = "llm-token"
-AUTH = {"Authorization": f"Bearer {TOKEN}"}
 RUN = {"run_id": "run-1", "owner_id": "alice", "budget_usd": "0.20", "step": "plan"}
-EICAR = bytes.fromhex(
-    "58354f2150254041505b345c505a58353428505e2937434329377d2445494341522d5354414e444152442d"
-    "414e544956495255532d544553542d46494c452124482b482a"
-)
+
+
+def token_for(run: dict[str, str] | None = None, issuer: str = "mcp") -> dict[str, str]:
+    run = run or RUN
+    context = {k: v for k, v in run.items() if k != "owner_id"}
+    return auth(issuer, "llm", run["owner_id"], ("llm",), **context)
+
+
+AUTH = token_for()
 
 
 def completion(
@@ -55,16 +58,14 @@ class Harness:
     tracer: MemoryTracer
     requests: list[httpx.Request] = field(default_factory=list)
     sleeps: list[float] = field(default_factory=list)
-    storage: MemoryStorage = field(default_factory=MemoryStorage)
 
-    def chat(self, **overrides: Any) -> httpx.Response:
+    def chat(self, run: dict[str, str] | None = None, **overrides: Any) -> httpx.Response:
         body = {
             "role": "slide-writer",
             "messages": [{"role": "user", "content": "Слайд про рынок"}],
-            "run": RUN,
             **overrides,
         }
-        return self.client.post("/v1/chat", json=body, headers=AUTH)
+        return self.client.post("/v1/chat", json=body, headers=token_for(run))
 
     def bodies(self) -> list[dict[str, Any]]:
         return [json.loads(r.content) for r in self.requests if r.method == "POST"]
@@ -79,7 +80,7 @@ def make(
     **settings_overrides: Any,
 ) -> Harness:
     base = {
-        "llm_service_token": SecretStr(TOKEN),
+        "trusted_service_keys": trusted("mcp"),
         "llm_provider_mode": mode,
         "openrouter_api_key": SecretStr("sk-or-v1-shared"),
         "orchestrator_model": "openai/orch",
@@ -109,14 +110,13 @@ def make(
         if mode == "fake"
         else HttpProvider(30, settings.llm_max_retries, httpx.MockTransport(handler), sleep)
     )
-    state = ServiceState(storage=harness.storage)
     service = LlmService(
         settings,
         build_roles(settings),
         provider,
         usage,
         tracer,
-        LocalToolCaller(build_server(state)),
+        pools=build_pools(settings),
     )
     harness.client = TestClient(create_app(settings, run_startup=False, service=service))
     return harness
@@ -310,13 +310,7 @@ def test_unknown_role_rejected() -> None:
 
 def test_openai_compatible_endpoint() -> None:
     h = make([httpx.Response(200, json=completion())])
-    headers = {
-        **AUTH,
-        "X-Run-Id": "run-1",
-        "X-Owner-Id": "alice",
-        "X-Budget-Usd": "0.2",
-        "X-Step": "judge",
-    }
+    headers = token_for({**RUN, "step": "judge"})
     body = {"model": "judge", "messages": [{"role": "user", "content": "оцени"}], "temperature": 0}
     response = h.client.post("/v1/chat/completions", json=body, headers=headers)
     assert response.status_code == 200, response.text
@@ -328,12 +322,12 @@ def test_openai_compatible_endpoint() -> None:
     assert h.usage.entries[0].role == "judge"
 
 
-def test_openai_endpoint_requires_run_headers_and_no_stream() -> None:
+def test_openai_endpoint_requires_run_context_and_no_stream() -> None:
     h = make()
     body = {"model": "judge", "messages": [{"role": "user", "content": "x"}]}
-    assert h.client.post("/v1/chat/completions", json=body, headers=AUTH).status_code == 400
-    headers = {**AUTH, "X-Run-Id": "r", "X-Owner-Id": "alice"}
-    streamed = h.client.post("/v1/chat/completions", json={**body, "stream": True}, headers=headers)
+    no_run = auth("mcp", "llm", "alice", ("llm",))  # токен без ctx.run_id
+    assert h.client.post("/v1/chat/completions", json=body, headers=no_run).status_code == 400
+    streamed = h.client.post("/v1/chat/completions", json={**body, "stream": True}, headers=AUTH)
     assert streamed.status_code == 400
 
 
@@ -357,13 +351,11 @@ def test_usage_summary_and_finish_are_per_owner() -> None:
     h = make([httpx.Response(200, json=completion())] * 2)
     h.chat()
     h.chat()
-    summary = h.client.get("/v1/usage?run_id=run-1", headers={**AUTH, "X-Owner-Id": "alice"}).json()
+    summary = h.client.get("/v1/usage", headers=AUTH).json()
     assert (summary["calls"], summary["tokens_in"], summary["cost_usd"]) == (2, 200, "0.0024")
-    other = h.client.get("/v1/usage?run_id=run-1", headers={**AUTH, "X-Owner-Id": "bob"}).json()
+    other = h.client.get("/v1/usage", headers=token_for({**RUN, "owner_id": "bob"})).json()
     assert other["calls"] == 0
-    finished = h.client.post(
-        "/v1/runs/run-1/finish", headers={**AUTH, "X-Owner-Id": "alice"}
-    ).json()
+    finished = h.client.post("/v1/runs/finish", headers=AUTH).json()
     assert finished["calls"] == 2
 
 
@@ -385,44 +377,105 @@ def test_trace_is_masked() -> None:
     assert "<API_KEY>" in dumped
 
 
-# ---------------------------------------------------------------- инструменты через mcp
+# ---------------------------------------------------------------- JWT: llm вызывает только mcp
 
 
-def test_scan_file_tool_through_mcp() -> None:
+@pytest.mark.parametrize("issuer", ["backend", "worker"])
+def test_only_mcp_may_call_llm(issuer: str) -> None:
+    """backend и worker в llm не ходят (замечание п. 2): их токены отклоняются."""
     h = make()
-    h.storage.objects["uploads/alice/j1/a.pdf"] = b"%PDF-1.7 clean"
-    h.storage.objects["uploads/alice/j1/b.pdf"] = b"%PDF-1.7 " + EICAR
-    body = {"arguments": {"key": "uploads/alice/j1/a.pdf"}, "run": RUN}
-    clean = h.client.post("/v1/tools/scan_file", json=body, headers=AUTH).json()
-    assert clean["result"]["verdict"] == "clean"
-    body["arguments"] = {"key": "uploads/alice/j1/b.pdf"}
-    infected = h.client.post("/v1/tools/scan_file", json=body, headers=AUTH).json()
-    assert infected["result"]["verdict"] == "infected"
-    assert [e.name for e in h.tracer.events] == ["tool:scan_file", "tool:scan_file"]
+    body = {"role": "slide-writer", "messages": [{"role": "user", "content": "x"}]}
+    response = h.client.post("/v1/chat", json=body, headers=token_for(issuer=issuer))
+    assert response.status_code == 401
+    assert h.requests == []
 
 
-def test_tool_rejects_foreign_prefix_and_unknown_tool() -> None:
+def test_llm_requires_token_scope_and_audience() -> None:
     h = make()
-    bad = {"arguments": {"key": "versions/alice/p/v.pptx"}, "run": RUN}
-    response = h.client.post("/v1/tools/scan_file", json=bad, headers=AUTH)
-    assert (response.status_code, response.json()["code"]) == (502, "tool_error")
-    unknown = h.client.post(
-        "/v1/tools/index_chunks", json={"arguments": {}, "run": RUN}, headers=AUTH
+    body = {"role": "slide-writer", "messages": [{"role": "user", "content": "x"}]}
+    assert h.client.post("/v1/chat", json=body).status_code == 401
+    wrong_scope = auth("mcp", "llm", "alice", ("tools",), run_id="r", budget_usd="1")
+    assert h.client.post("/v1/chat", json=body, headers=wrong_scope).status_code == 401
+    wrong_aud = auth("mcp", "backend", "alice", ("llm",), run_id="r", budget_usd="1")
+    assert h.client.post("/v1/chat", json=body, headers=wrong_aud).status_code == 401
+    assert h.requests == []
+
+
+def test_run_and_budget_come_from_token_not_body() -> None:
+    """Тело не может подменить владельца или бюджет: поля run в ChatRequest нет."""
+    h = make([httpx.Response(200, json=completion())])
+    body = {
+        "role": "slide-writer",
+        "messages": [{"role": "user", "content": "x"}],
+        "run": {**RUN, "owner_id": "mallory", "budget_usd": "99"},
+    }
+    assert h.client.post("/v1/chat", json=body, headers=AUTH).status_code == 422
+    seed(h, "0.20")
+    assert h.chat().status_code == 402  # бюджет 0.20 из токена исчерпан
+
+
+# ---------------------------------------------------------------- балансировка деплойментов
+
+
+def test_deployments_share_load_and_fail_over() -> None:
+    """Две модели роли: при 429 у первой запрос сразу уходит ко второй (замечание п. 6)."""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        seen.append(model)
+        if model == "a/writer":
+            return httpx.Response(429, headers={"retry-after": "0"})
+        return httpx.Response(200, json=completion())
+
+    h = make(handler, slide_writer_model="a/writer,b/writer", llm_max_retries=0)
+    first = h.chat()
+    assert first.status_code == 200, first.text
+    assert first.json()["deployment"] in {"slide-writer#0", "slide-writer#1"}
+    seen.clear()
+    for _ in range(3):  # a/writer на паузе: все запросы — на b/writer
+        assert h.chat().status_code == 200
+    assert seen == ["b/writer"] * 3
+    statuses = [e.status for e in h.usage.entries]
+    assert statuses.count("rate_limited") <= 1
+
+
+def test_all_deployments_down_gives_503() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    h = make(handler, slide_writer_model="a/w,b/w", llm_max_retries=0)
+    response = h.chat()
+    assert (response.status_code, response.json()["code"]) == (503, "provider_unavailable")
+
+
+def test_bad_request_does_not_switch_deployment() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "плохой запрос"}})
+
+    h = make(handler, slide_writer_model="a/w,b/w", llm_max_retries=0)
+    assert h.chat().status_code == 502
+    assert len(h.requests) == 1
+
+
+def test_deployment_keys_and_urls_per_model() -> None:
+    h = make(
+        [httpx.Response(200, json=completion())],
+        slide_writer_model="a/w,b/w",
+        slide_writer_base_url="https://one.example/v1,https://two.example/v1",
+        slide_writer_api_key=SecretStr("k1,k2"),
     )
-    assert unknown.status_code == 404
+    pool = h.client.app.state.service.pools["slide-writer"]  # type: ignore[attr-defined]
+    roles = [state.role for state in pool.states]
+    assert [r.base_url for r in roles] == ["https://one.example/v1", "https://two.example/v1"]
+    assert [r.api_key.get_secret_value() for r in roles] == ["k1", "k2"]
 
 
-@pytest.mark.parametrize("tool", ["scan_file", "parse_document", "render_preview"])
-def test_tool_key_of_other_owner_is_forbidden(tool: str) -> None:
-    """Ключ файла с чужим владельцем не доходит до mcp, даже если backend ошибся."""
-    h = make()
-    h.storage.objects["uploads/bob/j1/a.pdf"] = b"%PDF-1.7 secret"
-    arguments = {"key": "uploads/bob/j1/a.pdf", "document_id": str(uuid.uuid4())}
-    response = h.client.post(
-        f"/v1/tools/{tool}", json={"arguments": arguments, "run": RUN}, headers=AUTH
-    )
-    assert (response.status_code, response.json()["code"]) == (403, "forbidden_key")
-    assert h.tracer.events == []
+def test_mismatched_deployment_lists_are_rejected() -> None:
+    from llm_service.roles import RoleConfigError
+
+    with pytest.raises(RoleConfigError):
+        build_pools(Settings(slide_writer_model="a,b,c", slide_writer_base_url="x,y"))
 
 
 # ---------------------------------------------------------------- fake-режим и /health
@@ -492,19 +545,3 @@ def test_health_checks_role_capabilities() -> None:
     assert body["checks"]["role:slide-writer"].startswith("fail: контекст 8000")
     assert body["checks"]["role:judge"] == "fail: модель не найдена у провайдера"
     assert body["checks"]["role:embeddings"] == "not_configured"
-
-
-def test_owner_id_for_tools_comes_from_run_context() -> None:
-    """find_image, index_chunks, search_chunks получают owner_id из RunInfo, а не от модели."""
-    calls: list[tuple[str, dict[str, Any]]] = []
-
-    class Recorder:
-        async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-            calls.append((name, arguments))
-            return {"key": "images/alice/x.png"}
-
-    h = make()
-    h.client.app.state.service.tools = Recorder()  # type: ignore[attr-defined]
-    body = {"arguments": {"query": "кофе", "owner_id": "mallory"}, "run": RUN}
-    assert h.client.post("/v1/tools/find_image", json=body, headers=AUTH).status_code == 200
-    assert calls == [("find_image", {"query": "кофе", "owner_id": "alice"})]

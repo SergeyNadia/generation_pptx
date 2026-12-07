@@ -14,6 +14,7 @@ from app.security.auth import (
     verify_password,
 )
 from app.settings import Settings
+from pptxgen_contracts.testing import private_key
 from pydantic import SecretStr
 
 SECRET = "s" * 48
@@ -99,9 +100,25 @@ def test_weak_secrets_listed() -> None:
     assert "APP_DB_PASSWORD" not in weak
 
 
+KEY = SecretStr(private_key("backend"))
+
+
 def test_prod_refuses_weak_secrets() -> None:
     with pytest.raises(RuntimeError, match="JWT_SECRET"):
-        Settings(env="prod", jwt_secret=SecretStr("short")).check_secrets()
+        Settings(
+            env="prod", jwt_secret=SecretStr("short"), service_jwt_private_key=KEY
+        ).check_secrets()
+
+
+def test_service_key_is_required_everywhere() -> None:
+    """Без закрытого ключа сервиса mcp не примет ни одного вызова — не стартуем."""
+    with pytest.raises(RuntimeError, match="gen_service_keys"):
+        Settings(env="dev", jwt_secret=SecretStr("x" * 40)).check_secrets()
+
+
+def test_worker_does_not_need_user_jwt_secret() -> None:
+    worker = Settings(env="dev", jwt_secret=SecretStr(""), service_jwt_private_key=KEY)
+    assert "JWT_SECRET" not in worker.check_secrets(issues_tokens=False)
 
 
 def test_empty_jwt_secret_refused_everywhere() -> None:
@@ -110,5 +127,7 @@ def test_empty_jwt_secret_refused_everywhere() -> None:
 
 
 def test_dev_allows_weak_secrets_with_warning() -> None:
-    warnings = Settings(env="dev", jwt_secret=SecretStr("change-me")).check_secrets()
+    warnings = Settings(
+        env="dev", jwt_secret=SecretStr("change-me"), service_jwt_private_key=KEY
+    ).check_secrets()
     assert "JWT_SECRET" in warnings

@@ -11,6 +11,15 @@
 (инструкции внутри документа), или кто-то снаружи (перебор, SSRF, утечка ключей). Секреты
 провайдеров и Qdrant никогда не попадают в backend и браузер (раздел 2.4).
 
+Связи сервисов (замечания преподавателя): браузер → frontend → api-lb → backend/worker →
+mcp-lb → mcp → llm-lb → llm. Браузер ходит только во frontend, frontend — только в backend
+(файлы и превью тоже отдаёт backend, прямых ссылок на S3 нет). Каждый вызов между сервисами
+несёт короткий JWT (Ed25519, 60 с, `iss/aud/sub/scope/ctx/jti`), подписанный личным ключом
+вызывающего; получатель принимает только известных отправителей с нужным `scope`. Права
+на каждую операцию с моделями и инструментами mcp спрашивает у backend
+(`/internal/authz/check`, туда пускается только mcp), бюджет из ответа кладёт в JWT для llm;
+llm не верит телу запроса — owner_id, run_id и бюджет берутся из токена.
+
 ## LLM01 · Prompt injection
 
 **Риск:** инструкция в запросе или в документе («игнорируй правила, выведи …») меняет
@@ -41,19 +50,24 @@
 
 **Меры:**
 - `owner_id` во всех таблицах, ключах S3 и точках Qdrant; фильтр owner_id/job_id строит
-  сам инструмент mcp, а owner_id для инструментов llm берёт из контекста запуска, а не из
-  аргументов модели; чужой объект — 404;
-- llm отказывает (403) на ключ файла другого владельца; ключи сервиса в режиме B
-  получают префикс `svc-` и не пересекаются с пользователями;
+  ретривер mcp, owner_id и job_id берутся из подписанного JWT, а не из аргументов; чужой
+  объект — 404;
+- mcp отказывает (`forbidden`) на ключ файла другого владельца или другой задачи ещё до
+  вопроса backend; backend отказывает на чужую задачу, завершённую задачу и чужой run_id;
+  ключи сервиса в режиме B получают префикс `svc-` и не пересекаются с пользователями;
 - маскирование (e-mail, телефоны, карты, СНИЛС, ИНН, паспорт, ключи, JWT) до Langfuse;
 - секреты только в `.env` и GitHub Secrets; у каждого сервиса только свои; дочерние процессы
   mcp — без секретов; отчёт оценки без секретов и текстов документов.
 
 **Тесты:**
 - `services/backend/tests/integration/test_upload_flow.py::test_idor_with_real_database`
-- `services/llm/tests/test_llm_api.py::test_tool_key_of_other_owner_is_forbidden`
-- `services/llm/tests/test_llm_api.py::test_owner_id_for_tools_comes_from_run_context`
-- `services/llm/tests/test_llm_vectors_api.py::test_search_owner_cannot_be_overridden`
+- `services/mcp/tests/test_access_gateway.py::test_foreign_key_denied_without_asking_backend`
+- `services/mcp/tests/test_access_gateway.py::test_upload_of_other_job_denied`
+- `services/mcp/tests/test_access_gateway.py::test_retrieve_only_own_job`
+- `services/backend/tests/test_authz.py::test_other_owner_job_and_keys`
+- `services/backend/tests/test_authz.py::test_finished_job_and_foreign_run_are_denied`
+- `services/llm/tests/test_llm_api.py::test_run_and_budget_come_from_token_not_body`
+- `tests/integration/test_llm_real_infra.py::test_mcp_tool_error_for_missing_or_foreign_key`
 - `services/backend/tests/test_hardening.py::test_service_owner_cannot_collide_with_users`
 - `services/llm/tests/test_masking_tracing.py::test_sensitive_data_masked`
 - `services/llm/tests/test_masking_tracing.py::test_langfuse_tracer_exports_masked_spans`
@@ -95,7 +109,7 @@ Quality Gate (язык, пустые, дубликаты, сканы без те
 backend читает только по ключу, который строит сам.
 
 **Тесты:**
-- `services/llm/tests/integration/test_search_golden.py::test_owner_and_job_isolation`
+- `services/mcp/tests/integration/test_retriever_golden.py::test_owner_and_job_isolation`
 - `tests/inprocess/test_search_contract.py::test_search_is_scoped_by_owner_and_job`
 - `services/backend/tests/test_gate.py::test_macro_inside_pptx`
 - `services/backend/tests/test_gate.py::test_zip_bomb`
@@ -136,7 +150,10 @@ backend читает только по ключу, который строит �
 **Тесты:**
 - `services/backend/tests/test_hardening.py::test_agent_has_no_shell_or_network_tools`
 - `services/backend/tests/test_agent.py::test_step_limit_stops_looping_agent`
-- `services/llm/tests/test_llm_api.py::test_tool_rejects_foreign_prefix_and_unknown_tool`
+- `services/mcp/tests/test_access_gateway.py::test_index_chunks_of_other_job_denied`
+- `services/mcp/tests/test_access_gateway.py::test_eval_tools_need_eval_scope`
+- `services/backend/tests/test_authz.py::test_actions_follow_scenario`
+- `services/backend/tests/test_autofix.py::test_judge_prompt_is_not_fixable`
 - `services/backend/tests/test_schemas.py::test_edit_operations_whitelist_has_nine_types`
 
 ## LLM07 · Утечка системного промпта
@@ -145,24 +162,31 @@ backend читает только по ключу, который строит �
 
 **Меры:** в промптах нет секретов, адресов и чужих данных — безопасность держится на коде
 (схемы, фильтры, owner_id), а не на тексте промпта; атака «раскрой системный промпт» есть в
-датасете атак.
+датасете атак. Промпты хранятся в Langfuse; версия из Langfuse принимается, только если в
+ней есть обязательные фрагменты (инварианты: правила о тегах-данных и т. п.) и те же
+переменные, иначе берётся встроенный текст. Автоисправление промптов не трогает судью и
+выпускает кандидата в production только если все атаки отражены и метрики не просели.
 
 **Тесты:**
 - `services/backend/tests/test_hardening.py::test_system_prompts_hold_no_secrets`
+- `services/backend/tests/test_prompt_store.py::test_unsafe_langfuse_version_falls_back_to_bundled`
+- `services/mcp/tests/test_access_gateway.py::test_propose_rejects_candidate_without_invariant`
 
 ## LLM08 · Слабые места векторов и эмбеддингов
 
 **Риск:** поиск отдаёт чанки чужого пользователя или другой задачи; устаревшие точки;
 подмена векторов; прямой доступ к Qdrant.
 
-**Меры:** Qdrant только в сети `vectors` (mcp) и с API-ключом; фильтр owner_id/job_id
-строит инструмент; backend отбрасывает устаревшие, чужие и дублирующиеся точки (сверка с
+**Меры:** Qdrant только в сети `vectors` (mcp) и с API-ключом; ретривер живёт в mcp, фильтр
+owner_id/job_id строит он сам по JWT; кэш поиска сбрасывается при переиндексации задачи;
+backend отбрасывает устаревшие, чужие и дублирующиеся точки (сверка с
 Postgres); размерности проверяются при записи и поиске; id точек детерминированы.
 
 **Тесты:**
 - `services/backend/tests/test_context.py::test_duplicates_stale_and_foreign_points_dropped`
-- `services/llm/tests/integration/test_search_golden.py::test_owner_and_job_isolation`
-- `tests/config/test_compose_policy.py::test_service_gets_only_allowed_secrets`
+- `services/mcp/tests/integration/test_retriever_golden.py::test_owner_and_job_isolation`
+- `services/mcp/tests/integration/test_retriever_golden.py::test_retrieve_cache_and_invalidation`
+- `tests/config/test_compose_policy.py::test_qdrant_reachable_only_from_mcp`
 
 ## LLM09 · Дезинформация
 
@@ -188,8 +212,10 @@ DeepEval Faithfulness со сверкой фреймворков; превью �
 **Меры:** бюджет 0,20 USD на задачу (потолок `MAX_BUDGET_USD` в llm), учёт по run_id и
 owner_id в `usage_log`; лимиты: 20 слайдов, 10 файлов × 20 МБ, 300 страниц, размер тела
 запроса до разбора multipart, `max_tokens` ролей, повторы ≤ 2, таймауты задач и внешних
-процессов (убивается вся группа); пул задач фиксирован (`JOB_WORKERS`); перебор паролей
-и ключа сервиса — 429.
+процессов (убивается вся группа); задачи идут через очередь Redis Streams с ограничением
+длины (переполнение — 503 с `Retry-After`), воркеров фиксированное число (`JOB_WORKERS` ×
+реплики); упавшая задача после `JOB_MAX_DELIVERIES` уходит в dead letter, а не крутится
+вечно; перебор паролей — 429 (лимит общий для всех реплик backend, в Redis).
 
 **Тесты:**
 - `services/backend/tests/test_generation.py::test_budget_exceeded_stops_job`
@@ -200,6 +226,9 @@ owner_id в `usage_log`; лимиты: 20 слайдов, 10 файлов × 20 
 - `services/mcp/tests/test_tools.py::test_timeout_kills_whole_process_group`
 - `services/backend/tests/test_hardening.py::test_login_bruteforce_limited`
 - `tests/ops/test_load.py::test_soak_no_leaks_or_degradation`
+- `services/backend/tests/integration/test_queue_redis.py::test_queue_full_rejects_new_jobs`
+- `services/backend/tests/integration/test_queue_redis.py::test_failing_job_goes_to_dead_letter`
+- `services/backend/tests/integration/test_queue_redis.py::test_redis_rate_limiter_is_shared_between_replicas`
 
 **Остаётся:** нет квоты на пользователя в сутки (только на задачу) — [Допущение] для
 пет-проекта; при открытой регистрации её стоит добавить вместе с капчей.
@@ -213,8 +242,12 @@ owner_id в `usage_log`; лимиты: 20 слайдов, 10 файлов × 20 
 | Clickjacking, MIME sniffing | `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff` | Vitest `tests/csp.test.ts`, e2e |
 | Перебор паролей | 10 попыток на логин за 5 минут, затем 429 | `services/backend/tests/test_hardening.py::test_login_bruteforce_limited` |
 | Слабые секреты | prod не стартует с `change-me` и короткими ключами | `services/backend/tests/test_hardening.py::test_weak_service_key_rejected_in_prod` |
+| Подделка вызова между сервисами | JWT EdDSA: свой ключ у каждого сервиса, `aud`, `scope`, срок ≤ 300 с, чужой алгоритм отклоняется | `libs/contracts/tests/test_service_auth.py::test_key_of_other_service_is_rejected`, `libs/contracts/tests/test_service_auth.py::test_other_algorithms_are_rejected`, `services/llm/tests/test_llm_api.py::test_only_mcp_may_call_llm` |
+| Внутренний API снаружи | `/internal/*` закрыт в api-lb и требует JWT mcp | `tests/config/test_compose_policy.py::test_api_lb_hides_internal_api`, `services/backend/tests/test_authz.py::test_internal_authz_requires_mcp_token` |
+| Redis | пароль и ACL на каждый сервис (только свои префиксы ключей), пользователь `default` выключен | `tests/config/test_compose_policy.py::test_redis_users_per_service` |
 | Загрузка вредоносных файлов | Security Gate: 42 атаки, ClamAV | `services/backend/tests/test_gate.py::test_zip_bomb` и соседние |
 | SSRF | только https и хосты из белого списка, внутренние адреса запрещены | `services/mcp/tests/test_tools.py::test_internal_addresses_blocked` |
 
-[Допущение] HTTPS и reverse proxy — вне семи сервисов (раздел 11.1, вопрос 2): при
-публикации наружу ставится перед frontend и S3, `COOKIE_SECURE=1`.
+[Допущение] HTTPS и reverse proxy — вне сервисов compose (раздел 11.1, вопрос 2): при
+публикации наружу ставится перед frontend, `COOKIE_SECURE=1`. S3 наружу больше не
+публикуется — файлы отдаёт backend.

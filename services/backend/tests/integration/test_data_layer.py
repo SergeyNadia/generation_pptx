@@ -1,12 +1,8 @@
 """Этап 1, интеграция: Postgres (роли, миграции, чекпойнтер) и SeaweedFS (S3, подписи)."""
 
-import time
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Iterator
 from typing import Any
-from urllib.parse import urlsplit
 
 import psycopg
 import pytest
@@ -19,7 +15,9 @@ from app.db.base import Base
 from app.db.engine import make_engine
 from app.main import create_app, make_filestore
 from app.settings import Settings
+from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
+from pptxgen_contracts.testing import private_key
 from pydantic import SecretStr
 from sqlalchemy import Engine, inspect
 
@@ -41,7 +39,6 @@ def settings_for(pg: Any, s3: Any | None = None, bucket: str = "pptxgen-test") -
     if s3 is not None:
         extra = {
             "s3_endpoint": s3.endpoint,
-            "s3_public_endpoint": s3.public_endpoint,
             "s3_access_key": SecretStr(s3.access_key),
             "s3_secret_key": SecretStr(s3.secret_key),
             "s3_bucket": bucket,
@@ -52,6 +49,7 @@ def settings_for(pg: Any, s3: Any | None = None, bucket: str = "pptxgen-test") -
         pg_port=pg.port,
         app_db_password=SecretStr(pg.app_password),
         jwt_secret=SecretStr("integration-secret-" + "q" * 32),
+        service_jwt_private_key=SecretStr(private_key("backend")),
         **extra,
     )
 
@@ -170,19 +168,10 @@ def store(s3: Any) -> S3FileStore:
 def settings_for_s3(s3: Any) -> Settings:
     return Settings(
         s3_endpoint=s3.endpoint,
-        s3_public_endpoint=s3.public_endpoint,
         s3_access_key=SecretStr(s3.access_key),
         s3_secret_key=SecretStr(s3.secret_key),
         s3_bucket="pptxgen-test",
     )
-
-
-def _fetch(url: str) -> tuple[int, bytes]:
-    try:
-        with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310 — тестовый адрес
-            return response.status, response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, b""
 
 
 def test_put_get_exists_delete(store: S3FileStore) -> None:
@@ -203,36 +192,15 @@ def test_path_traversal_rejected_before_network(store: S3FileStore) -> None:
         store.get("/etc/passwd")
 
 
-def test_presigned_url_uses_public_host_and_works(store: S3FileStore, s3: Any) -> None:
-    key = f"versions/u1/{uuid.uuid4()}/{uuid.uuid4()}.pptx"
-    store.put(key, b"PK\x03\x04 pptx", "application/vnd.ms-powerpoint")
-    url = store.presign_get(key, ttl_s=60, download_name="Отчёт.pptx")
-    assert urlsplit(url).netloc == urlsplit(s3.public_endpoint).netloc
-    status, body = _fetch(url)
-    assert (status, body) == (200, b"PK\x03\x04 pptx")
-
-
-def test_presigned_url_breaks_on_other_host(store: S3FileStore, s3: Any) -> None:
-    """Почему нужны два адреса: подпись привязана к хосту из публичного адреса."""
-    if urlsplit(s3.public_endpoint).netloc == urlsplit(s3.endpoint).netloc:
-        pytest.skip("нужен отдельный публичный адрес S3 (TEST_S3_PUBLIC_ENDPOINT)")
-    key = f"previews/u1/{uuid.uuid4()}/001.png"
-    store.put(key, b"\x89PNG", "image/png")
-    url = store.presign_get(key, ttl_s=60)
-    internal = urlsplit(s3.endpoint)
-    tampered = urlsplit(url)._replace(netloc=internal.netloc).geturl()
-    assert tampered != url
-    status, _ = _fetch(tampered)
-    assert status == 403
-
-
-def test_presigned_url_expires(store: S3FileStore) -> None:
-    key = f"previews/u1/{uuid.uuid4()}/001.png"
-    store.put(key, b"\x89PNG", "image/png")
-    url = store.presign_get(key, ttl_s=1)
-    assert _fetch(url)[0] == 200
-    time.sleep(2.5)
-    assert _fetch(url)[0] == 403
+def test_bucket_creation_is_safe_for_parallel_replicas(s3: Any) -> None:
+    """Реплики backend и worker стартуют одновременно: второй create_bucket не роняет старт."""
+    settings = settings_for_s3(s3).model_copy(update={"s3_bucket": f"race-{uuid.uuid4().hex[:8]}"})
+    first, second = make_filestore(settings), make_filestore(settings)
+    first.ensure_bucket()
+    second._s3.head_bucket = lambda **_: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        ClientError({"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}}, "Head")
+    )
+    second.ensure_bucket()  # «нет бакета» → create → уже создан соседом: не ошибка
 
 
 # ---------------------------------------------------------------- старт сервиса
@@ -244,3 +212,28 @@ def test_backend_startup_prepares_everything(pg: Any, s3: Any) -> None:
         response = client.get("/health")
     assert response.status_code == 200, response.text
     assert response.json()["checks"] == {"postgres": "ok", "checkpoints": "ok", "s3": "ok"}
+
+
+def test_parallel_migrations_do_not_conflict(pg: Any) -> None:
+    """Несколько реплик мигрируют одновременно: advisory-lock, схема одна, ошибок нет."""
+    import threading
+
+    settings = settings_for(pg)
+    errors: list[BaseException] = []
+
+    def migrate_once() -> None:
+        engine = make_engine(settings)
+        try:
+            migrate.upgrade(engine)
+            migrate.setup_checkpointer(settings.checkpoints_conninfo())
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            engine.dispose()
+
+    threads = [threading.Thread(target=migrate_once) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert errors == []

@@ -52,13 +52,17 @@ def call_structured[M: BaseModel](
     model: type[M],
     retries: int,
     check: Callable[[M], None] | None = None,
+    prompt: dict[str, Any] | None = None,
 ) -> tuple[M, int]:
     """Возвращает (проверенный объект, число попыток). check бросает ValueError с причиной."""
     schema = response_json_schema(model)
     history = list(messages)
     error_text = ""
     for attempt in range(1, retries + 2):
-        answer = models.chat(ctx, role, history, response_schema=schema, schema_name=model.__name__)
+        extra: dict[str, Any] = {"prompt": prompt} if prompt else {}
+        answer = models.chat(
+            ctx, role, history, response_schema=schema, schema_name=model.__name__, **extra
+        )
         content = answer.content or ""
         try:
             parsed = model.model_validate_json(extract_json(content))

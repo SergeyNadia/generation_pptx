@@ -10,6 +10,7 @@ from app.main import create_app, make_filestore
 from app.settings import Settings
 from attack_files import docx_bytes, eicar_pdf, macro_pptx, pptx_bytes
 from fastapi.testclient import TestClient
+from pptxgen_contracts.testing import private_key
 from pydantic import SecretStr
 
 pytestmark = pytest.mark.integration
@@ -23,14 +24,14 @@ def client(pg: Any, s3: Any) -> Any:
         pg_port=pg.port,
         app_db_password=SecretStr(pg.app_password),
         s3_endpoint=s3.endpoint,
-        s3_public_endpoint=s3.public_endpoint,
         s3_access_key=SecretStr(s3.access_key),
         s3_secret_key=SecretStr(s3.secret_key),
         s3_bucket=f"flow-{uuid.uuid4().hex[:8]}",
         jwt_secret=SecretStr("integration-secret-" + "z" * 32),
+        service_jwt_private_key=SecretStr(private_key("backend")),
     )
     with TestClient(create_app(settings)) as test_client:
-        # Антивирус здесь — фейк (EICAR): цепочка через llm и mcp проверяется отдельно.
+        # Антивирус здесь — фейк (EICAR): цепочка через mcp проверяется отдельно.
         container = test_client.app.state.container  # type: ignore[attr-defined]
         container.models = FakeModelClient(container.files)
         test_client.settings = settings  # type: ignore[attr-defined]

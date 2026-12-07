@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ждёт тестовые Postgres, Qdrant и SeaweedFS (`make test-infra-up` или CI) и печатает TEST_*.
+"""Ждёт тестовые Postgres, Qdrant, SeaweedFS и Redis (`make test-infra-up` или CI), печатает TEST_*.
 
 В stdout — только строки KEY=VALUE (для `>> $GITHUB_ENV`) или, с флагом --export, строки
 `export KEY='VALUE'` для bash: eval "$(python scripts/wait_test_infra.py --export)".
@@ -14,11 +14,11 @@ import urllib.request
 ENV = {
     "TEST_PG_ADMIN_DSN": "host=127.0.0.1 port=55432 user=postgres password=pgsuper dbname=postgres",
     "TEST_S3_ENDPOINT": "http://127.0.0.1:18333",
-    "TEST_S3_PUBLIC_ENDPOINT": "http://localhost:18333",
     "TEST_S3_ACCESS_KEY": "testaccess",
     "TEST_S3_SECRET_KEY": "testsecret",
     "TEST_QDRANT_URL": "http://127.0.0.1:6333",
     "TEST_QDRANT_API_KEY": "testqdrantkey",
+    "TEST_REDIS_URL": "redis://127.0.0.1:56379/0",
 }
 
 
@@ -43,6 +43,7 @@ def main(timeout_s: float = 180) -> int:
         "postgres": lambda: tcp_open(55432),  # TCP открывается только после init-скриптов
         "qdrant": lambda: http_ok("http://127.0.0.1:6333/healthz") and tcp_open(6334),
         "seaweedfs": lambda: http_ok("http://127.0.0.1:18333/healthz"),
+        "redis": lambda: tcp_open(56379),
     }
     deadline = time.monotonic() + timeout_s
     pending = set(checks)

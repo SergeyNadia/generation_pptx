@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { expect, test, type Page } from "@playwright/test";
 
 const FIXTURES = "e2e/fixtures";
@@ -24,7 +26,7 @@ async function expectDeck(page: Page, slides: number) {
   await expect(page.getByTestId("job-status")).toHaveText("готово", { timeout: 30_000 });
   const images = page.getByRole("img", { name: /^Слайд \d+$/ });
   await expect(images).toHaveCount(slides);
-  // картинки действительно загрузились по подписанным ссылкам
+  // картинки действительно загрузились — через BFF у backend, а не из S3
   await expect
     .poll(() => images.evaluateAll((all) => all.every((img) => (img as HTMLImageElement).naturalWidth > 0)))
     .toBe(true);
@@ -35,9 +37,13 @@ test("сценарий 1: текст → презентация, превью, �
   await send(page, "Презентация про историю чая на 3 слайда");
   await expectDeck(page, 3);
 
-  const download = page.waitForResponse((r) => r.url().includes("/e2e-files/versions/"));
+  const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "Скачать .pptx" }).first().click();
-  expect((await download).status()).toBe(200);
+  const file = await download;
+  // файл отдаёт backend через BFF (свой origin), а не S3 по подписанной ссылке
+  expect(file.url()).toContain("/api/backend/versions/");
+  const saved = readFileSync(await file.path());
+  expect(saved.subarray(0, 2).toString()).toBe("PK"); // .pptx — это ZIP
 
   await page.getByLabel("Текст правки").fill("Добавь заметки к первому слайду");
   await page.getByRole("button", { name: "Изменить" }).click();

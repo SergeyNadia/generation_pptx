@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp import Client
+from mcp_harness import call
 from mcp_service.parsing import ParseConfig, parse, precheck_pdf
-from mcp_service.server import ServiceState, build_server
+from mcp_service.server import ServiceState
 from mcp_service.storage import MemoryStorage
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -83,20 +83,18 @@ async def test_hung_parser_is_killed(tmp_path: Path) -> None:
     storage = MemoryStorage()
     storage.objects["uploads/u/j/a.docx"] = fixture("report.docx")
     state = ServiceState(storage=storage, parse_config=config(str(slow), timeout=1))
-    async with Client(build_server(state)) as client:
-        result = await client.call_tool(
-            "parse_document", {"key": "uploads/u/j/a.docx", "document_id": DOC_ID}
-        )
+    result = await call(
+        state, "parse_document", {"key": "uploads/u/j/a.docx", "document_id": DOC_ID}
+    )
     assert result.is_error
     assert "ProcessTimeoutError" in result.content[0].text
 
 
 async def test_foreign_prefix_rejected() -> None:
     state = ServiceState(storage=MemoryStorage(), parse_config=config())
-    async with Client(build_server(state)) as client:
-        result = await client.call_tool(
-            "parse_document", {"key": "versions/u/p/v.pptx", "document_id": DOC_ID}
-        )
+    result = await call(
+        state, "parse_document", {"key": "versions/u/p/v.pptx", "document_id": DOC_ID}
+    )
     assert result.is_error
 
 
@@ -108,8 +106,7 @@ async def call_parse(name: str) -> tuple[Any, MemoryStorage]:
     key = f"uploads/owner1/job1/{name}"
     storage.objects[key] = fixture(name)
     state = ServiceState(storage=storage, parse_config=config())
-    async with Client(build_server(state)) as client:
-        result = await client.call_tool("parse_document", {"key": key, "document_id": DOC_ID})
+    result = await call(state, "parse_document", {"key": key, "document_id": DOC_ID})
     assert not result.is_error, result.content
     return result.structured_content, storage
 

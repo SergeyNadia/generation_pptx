@@ -1,16 +1,17 @@
 """Конвейер документов сценария 3 (раздел 4.3): parse → Quality Gate → чанки → индекс.
 
 Для каждого документа задачи:
-1. llm → mcp `parse_document`: Docling, элементы в `parsed/<owner>/<doc>.elements.json`;
+1. mcp `parse_document` (права — у backend): Docling, элементы в
+   `parsed/<owner>/<doc>.elements.json`;
 2. Quality Gate: плохой документ получает статус rejected с причиной, остальные идут дальше;
 3. чанкование (раздел 5.2), дедупликация по хэшу текста в пределах задачи;
 4. чанки в Postgres (`chunks`), статус parsed;
-5. llm `/v1/index` с replace_documents: три вектора, точки в Qdrant, старые точки документа
-   удаляются; статус indexed.
+5. ретривер mcp `index_chunks` с replace_documents: три вектора считает llm, точки — в Qdrant,
+   старые точки документа удаляются; статус indexed.
 
 Повторный запуск идемпотентен: id чанка детерминирован (документ, номер, хэш текста),
 Postgres и Qdrant приводятся к одному и тому же набору. Ошибка инструмента на одном
-документе отсеивает только его; недоступность llm, бюджет и т. п. прерывают конвейер.
+документе отсеивает только его; недоступность mcp или llm, бюджет и т. п. прерывают конвейер.
 """
 
 import uuid
@@ -34,7 +35,7 @@ from app.core.ports import (
 
 PROCESSABLE = frozenset({"clean", "parsed", "indexed", "rejected"})
 TOKEN_BATCH = 1000
-MAX_CHUNKS_PER_DOCUMENT = 2000  # лимит одного /v1/index с заменой точек документа
+MAX_CHUNKS_PER_DOCUMENT = 2000  # лимит одного index_chunks с заменой точек документа
 
 
 @dataclass(frozen=True)
@@ -196,7 +197,9 @@ class DocumentPipeline:
             result: list[int] = []
             for start in range(0, len(texts), TOKEN_BATCH):
                 result.extend(
-                    self.models.count_tokens("embeddings", texts[start : start + TOKEN_BATCH])
+                    self.models.count_tokens(
+                        ctx.at("tokens"), "embeddings", texts[start : start + TOKEN_BATCH]
+                    )
                 )
             return result
 

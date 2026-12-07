@@ -4,12 +4,12 @@ import pytest
 from mcp_service.qdrant_store import CollectionSpec
 from mcp_service.server import MCP_PATH, create_app
 from mcp_service.settings import Settings
+from pptxgen_contracts.testing import auth, trusted
 from pptxgen_contracts.vectors import COLBERT_VECTOR, DENSE_VECTOR, SPARSE_VECTOR
-from pydantic import SecretStr
 from qdrant_client import models as qm
 from starlette.testclient import TestClient
 
-TOKEN = "mcp-test-token"
+TOKEN = auth("backend", "mcp", "alice", ("tools",), run_id="r1", job_id="j1")
 MCP_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
@@ -27,7 +27,9 @@ INITIALIZE = {
 
 
 def offline_app(allowed_hosts: str = "testserver") -> TestClient:
-    settings = Settings(mcp_service_token=SecretStr(TOKEN), mcp_allowed_hosts=allowed_hosts)
+    settings = Settings(
+        trusted_service_keys=trusted("backend", "worker"), mcp_allowed_hosts=allowed_hosts
+    )
     return TestClient(create_app(settings, run_startup=False))
 
 
@@ -49,8 +51,23 @@ def test_mcp_requires_token(client: TestClient) -> None:
     assert client.post(MCP_PATH, json=INITIALIZE, headers=wrong).status_code == 401
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        auth("mcp", "mcp", "alice", ("tools",)),  # mcp не вызывает сам себя
+        auth("backend", "llm", "alice", ("tools",)),  # токен для другого сервиса
+        auth("backend", "mcp", "alice", ("llm",)),  # нет права tools
+    ],
+)
+def test_mcp_rejects_wrong_issuer_audience_scope(
+    client: TestClient, headers: dict[str, str]
+) -> None:
+    response = client.post(MCP_PATH, json=INITIALIZE, headers={**MCP_HEADERS, **headers})
+    assert response.status_code == 401
+
+
 def test_mcp_initialize_with_token(client: TestClient) -> None:
-    headers = {**MCP_HEADERS, "Authorization": f"Bearer {TOKEN}"}
+    headers = {**MCP_HEADERS, **TOKEN}
     response = client.post(MCP_PATH, json=INITIALIZE, headers=headers)
     assert response.status_code == 200, response.text
     result = response.json()["result"]
@@ -59,7 +76,7 @@ def test_mcp_initialize_with_token(client: TestClient) -> None:
 
 def test_dns_rebinding_protection_rejects_foreign_host() -> None:
     with offline_app("mcp:*") as foreign:
-        headers = {**MCP_HEADERS, "Authorization": f"Bearer {TOKEN}"}
+        headers = {**MCP_HEADERS, **TOKEN}
         response = foreign.post(MCP_PATH, json=INITIALIZE, headers=headers)
         assert response.status_code in (400, 403, 421)
 
@@ -70,9 +87,23 @@ async def test_ping_tool_in_process() -> None:
 
     async with Client(build_server()) as mcp_client:
         tools = await mcp_client.list_tools()
-        assert "ping" in {tool.name for tool in tools.tools}
+        names = {tool.name for tool in tools.tools}
+        assert {"ping", "chat", "retrieve", "index_chunks", "get_prompt"} <= names
+        # сырые операции с Qdrant наружу не торчат: только через ретривер
+        assert not {"search_chunks", "delete_chunks"} & names
         result = await mcp_client.call_tool("ping", {})
         assert result.content[0].text == "pong"  # type: ignore[union-attr]
+
+
+async def test_tool_without_http_token_is_denied() -> None:
+    """Вызов не по HTTP (нет JWT) — отказ, даже если сервер собран в том же процессе."""
+    from mcp import Client
+    from mcp_service.server import build_server
+
+    async with Client(build_server()) as mcp_client:
+        result = await mcp_client.call_tool("find_image", {"query": "кофе"})
+    assert result.is_error
+    assert "forbidden" in result.content[0].text  # type: ignore[union-attr]
 
 
 def test_collection_spec_matches_section_3_8() -> None:

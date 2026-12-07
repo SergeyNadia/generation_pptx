@@ -58,7 +58,6 @@ def files(request: pytest.FixtureRequest) -> FileStore:
     store = make_filestore(
         Settings(
             s3_endpoint=s3.endpoint,
-            s3_public_endpoint=s3.public_endpoint,
             s3_access_key=SecretStr(s3.access_key),
             s3_secret_key=SecretStr(s3.secret_key),
             s3_bucket="pptxgen-contract",
@@ -268,8 +267,6 @@ def test_filestore_roundtrip(files: FileStore) -> None:
     files.put(key, b"%PDF-1.7", "application/pdf")
     assert files.exists(key)
     assert files.get(key) == b"%PDF-1.7"
-    url = files.presign_get(key, ttl_s=60, download_name="Отчёт.pdf")
-    assert key in url
     files.delete(key)
     assert not files.exists(key)
     with pytest.raises(ObjectNotFoundError):
@@ -277,14 +274,13 @@ def test_filestore_roundtrip(files: FileStore) -> None:
     files.delete(key)  # удаление отсутствующего объекта — не ошибка
 
 
-@pytest.mark.parametrize("method", ["put", "get", "exists", "delete", "presign_get"])
+@pytest.mark.parametrize("method", ["put", "get", "exists", "delete"])
 def test_filestore_rejects_bad_keys(files: FileStore, method: str) -> None:
     args: dict[str, tuple[Any, ...]] = {
         "put": (b"x",),
         "get": (),
         "exists": (),
         "delete": (),
-        "presign_get": (60,),
     }
     with pytest.raises(InvalidKeyError):
         getattr(files, method)("uploads/../../etc/passwd", *args[method])

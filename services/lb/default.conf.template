@@ -1,0 +1,47 @@
+# Балансировщик ${LB_UPSTREAM_HOST}:${LB_UPSTREAM_PORT} (замечание преподавателя, п. 5–6).
+# Реплики берутся из встроенного DNS Docker (127.0.0.11) и перечитываются каждые 5 с:
+# `docker compose up --scale <сервис>=N` не требует перезапуска балансировщика.
+resolver 127.0.0.11 valid=5s ipv6=off;
+
+upstream pool {
+    zone pool 64k;
+    least_conn;  # длинные запросы к моделям: меньше активных соединений — туда и шлём
+    server ${LB_UPSTREAM_HOST}:${LB_UPSTREAM_PORT} resolve max_fails=2 fail_timeout=10s;
+    keepalive 32;
+}
+
+server {
+    listen ${LB_LISTEN};
+    server_tokens off;
+    client_max_body_size ${LB_MAX_BODY};
+
+    location = /lb-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # внутренний API (/internal/authz) снаружи не доступен: mcp ходит в backend напрямую
+    location ^~ ${LB_DENY_PREFIX} {
+        return 404;
+    }
+
+    location / {
+        proxy_pass http://pool;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        # Host — как у самого сервиса: у mcp включена защита от DNS rebinding
+        proxy_set_header Host ${LB_UPSTREAM_HOST}:${LB_UPSTREAM_PORT};
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Request-Id $request_id;
+        add_header X-Upstream $upstream_addr always;
+        # SSE-статусы задач и потоковые ответы MCP: без буферизации
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout ${LB_READ_TIMEOUT};
+        proxy_send_timeout ${LB_READ_TIMEOUT};
+        # повтор на другой реплике — только если соединение не удалось (POST не дублируется)
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+    }
+}

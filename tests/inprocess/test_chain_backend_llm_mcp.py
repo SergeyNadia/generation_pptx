@@ -1,108 +1,74 @@
-"""Этап 3: сквозная цепочка в одном процессе, без сети и Docker.
+"""Сквозная цепочка в одном процессе (замечания преподавателя, п. 1–4), без Docker:
 
-backend (HttpModelClient) → llm (/v1/*, fake-провайдер, учёт расхода) → mcp (scan_file) →
-хранилище файлов backend. Плюс совместимость fake-режима llm со схемами backend.
+браузер → backend (API) → mcp (uvicorn, JWT backend) → backend /internal/authz/check
+(JWT mcp) → llm (JWT mcp, fake-провайдер, учёт расхода) → хранилище файлов backend.
 """
 
 import json
-import uuid
+from collections.abc import Iterator
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from app.adapters.llm_client import HttpModelClient
+from app.adapters.mcp_client import McpModelClient
 from app.adapters.memory import MemoryFileStore, MemoryRepository, eicar_bytes
 from app.api.deps import Container
-from app.core.ports import BudgetExceededError, RunContext
+from app.core.ports import BudgetExceededError, ModelServiceError, RunContext
 from app.core.schemas import EditPlan, Plan, SlideSpec, response_json_schema
 from app.main import create_app as create_backend
 from app.settings import Settings as BackendSettings
 from fastapi.testclient import TestClient
 from llm_service.fake_schema import Hints, instance
-from llm_service.main import create_app as create_llm
-from llm_service.provider import FakeProvider
-from llm_service.roles import build_roles
-from llm_service.service import LlmService
-from llm_service.settings import Settings as LlmSettings
-from llm_service.tools import LocalToolCaller
-from llm_service.tracing import MemoryTracer
-from llm_service.usage import MemoryUsageStore, UsageEntry
-from mcp_service.server import ServiceState, build_server
-from pptxgen_contracts.storage_keys import validate_key
+from llm_service.usage import UsageEntry
+from pptxgen_contracts.testing import private_key, signer
 from pydantic import SecretStr
-
-TOKEN = "chain-token"
-
-
-class BackendFilesForMcp:
-    """mcp читает те же объекты, что положил backend (как общий бакет SeaweedFS)."""
-
-    def __init__(self, files: MemoryFileStore) -> None:
-        self.files = files
-
-    def get(self, key: str, allowed_prefixes: tuple[str, ...]) -> bytes:
-        return self.files.get(validate_key(key, allowed_prefixes))
-
-    def put(self, key: str, data: bytes, content_type: str, allowed: tuple[str, ...]) -> None:
-        self.files.put(validate_key(key, allowed), data, content_type)
+from stack import Stack, build_stack
 
 
 @pytest.fixture
-def chain() -> dict[str, Any]:
-    files = MemoryFileStore()
-    llm_settings = LlmSettings(llm_service_token=SecretStr(TOKEN), llm_provider_mode="fake")
-    usage = MemoryUsageStore()
-    mcp_state = ServiceState(storage=BackendFilesForMcp(files))
-    llm = LlmService(
-        llm_settings,
-        build_roles(llm_settings),
-        FakeProvider(),
-        usage,
-        MemoryTracer(),
-        LocalToolCaller(build_server(mcp_state)),
-    )
-    llm_client = TestClient(create_llm(llm_settings, run_startup=False, service=llm))
-    models = HttpModelClient("http://llm", TOKEN, client=llm_client)
-    backend_settings = BackendSettings(env="test", jwt_secret=SecretStr("s" * 40))
-    container = Container(backend_settings, MemoryRepository(), files, models, autostart=False)
-    backend = TestClient(create_backend(backend_settings, run_startup=False, container=container))
-    backend.post("/auth/register", json={"login": "alice", "password": "password123"})
-    token = backend.post("/auth/login", json={"login": "alice", "password": "password123"})
-    headers = {"Authorization": f"Bearer {token.json()['access_token']}"}
-    return {"backend": backend, "headers": headers, "models": models, "usage": usage}
+def stack() -> Iterator[Stack]:
+    built = build_stack()
+    yield built
+    built.close()
 
 
-def upload(chain: dict[str, Any], name: str, data: bytes) -> Any:
-    return chain["backend"].post(
+def upload(stack: Stack, headers: dict[str, str], name: str, data: bytes) -> Any:
+    return stack.backend.post(
         "/jobs",
         data={"text": "Сделай презентацию на основе документа"},
         files=[("files", (name, data, "application/pdf"))],
-        headers=chain["headers"],
+        headers=headers,
     )
 
 
-def test_clean_upload_scanned_through_llm_and_mcp(chain: dict[str, Any]) -> None:
-    response = upload(chain, "ok.pdf", b"%PDF-1.7 clean report")
+def test_clean_upload_scanned_through_mcp(stack: Stack) -> None:
+    headers = stack.login()
+    response = upload(stack, headers, "ok.pdf", b"%PDF-1.7 clean report")
     assert response.status_code == 201, response.text
     assert response.json()["scenario"] == "from_docs"
+    # mcp спросил backend о праве на антивирус (задачи ещё нет — только файлы этой загрузки)
+    names = [e.name for e in stack.hub.events]
+    assert "tool:scan_file" in names
 
 
-def test_infected_upload_rejected_through_llm_and_mcp(chain: dict[str, Any]) -> None:
-    response = upload(chain, "virus.pdf", b"%PDF-1.7 " + eicar_bytes())
+def test_infected_upload_rejected_through_mcp(stack: Stack) -> None:
+    headers = stack.login()
+    response = upload(stack, headers, "virus.pdf", b"%PDF-1.7 " + eicar_bytes())
     assert response.status_code == 422
     assert response.json()["details"][0]["code"] == "infected"
 
 
-def ctx(budget: str = "0.20") -> RunContext:
-    return RunContext("alice", uuid.uuid4(), uuid.uuid4(), Decimal(budget), step="plan")
+def running(stack: Stack, scenario: str = "generate") -> RunContext:
+    stack.login()
+    return stack.run_context("alice", scenario)
 
 
-def test_backend_gets_role_answer_and_usage(chain: dict[str, Any]) -> None:
-    """Критерий готовности этапа 3: backend получает ответ роли через llm, расход виден."""
-    run = ctx()
-    models: HttpModelClient = chain["models"]
+def test_backend_gets_role_answer_and_usage(stack: Stack) -> None:
+    """backend получает ответ роли через mcp → llm; расход виден; бюджет — от backend."""
+    ctx = running(stack)
+    models = stack.models
     answer = models.chat(
-        run,
+        ctx,
         "orchestrator",
         [{"role": "user", "content": "Презентация про кофе на 6 слайдов"}],
         response_schema=response_json_schema(Plan),
@@ -110,20 +76,67 @@ def test_backend_gets_role_answer_and_usage(chain: dict[str, Any]) -> None:
     )
     plan = Plan.model_validate_json(answer.content or "")
     assert len(plan.slides) == 6
-    summary = models.usage(run)
+    summary = models.usage(ctx)
     assert summary.calls == 1
     assert summary.tokens_in > 0
-    assert models.count_tokens("slide-writer", ["Привет"])[0] > 0
-    assert models.finish_run(run).calls == 1
+    assert models.count_tokens(ctx, "slide-writer", ["Привет"])[0] > 0
+    assert models.finish_run(ctx).calls == 1
+    [entry] = stack.usage.entries
+    assert (entry.owner_id, entry.run_id) == (ctx.owner_id, str(ctx.run_id))
 
 
-def test_budget_exceeded_reaches_backend(chain: dict[str, Any]) -> None:
-    run = ctx("0.10")
-    chain["usage"].record(
-        UsageEntry(str(run.run_id), "alice", "judge", "m", "chat", 0, 0, Decimal("0.10"), "ok", 1)
+def test_budget_exceeded_reaches_backend(stack: Stack) -> None:
+    ctx = running(stack)
+    stack.usage.record(
+        UsageEntry(
+            str(ctx.run_id),
+            ctx.owner_id,
+            "orchestrator",
+            "m",
+            "chat",
+            0,
+            0,
+            Decimal("0.20"),
+            "ok",
+            1,
+        )
     )
     with pytest.raises(BudgetExceededError):
-        chain["models"].chat(run, "judge", [{"role": "user", "content": "оцени"}])
+        stack.models.chat(ctx, "orchestrator", [{"role": "user", "content": "план"}])
+
+
+def test_mcp_denies_what_backend_does_not_allow(stack: Stack) -> None:
+    """Права решает backend: чужая задача, лишняя роль, судья без права eval — отказ."""
+    ctx = running(stack)
+    with pytest.raises(ModelServiceError) as denied:
+        stack.models.chat(ctx, "judge", [{"role": "user", "content": "оцени"}])
+    assert denied.value.code == "forbidden"
+    foreign = RunContext("mallory", ctx.run_id, ctx.job_id, ctx.budget_usd, step="x")
+    with pytest.raises(ModelServiceError) as other:
+        stack.models.chat(foreign, "orchestrator", [{"role": "user", "content": "x"}])
+    assert other.value.code == "forbidden"
+    with pytest.raises(ModelServiceError) as retrieve:
+        stack.models.search_chunks(ctx, "выручка", str(ctx.job_id))  # сценарий 1 без документов
+    assert retrieve.value.code == "forbidden"
+    assert stack.usage.entries == []  # до llm отказы не дошли
+
+
+def test_finished_job_loses_access(stack: Stack) -> None:
+    ctx = running(stack)
+    stack.models.chat(ctx, "orchestrator", [{"role": "user", "content": "план"}])
+    stack.container.repo.update_job(ctx.owner_id, ctx.job_id, status="succeeded")
+    # ответ backend закэширован в mcp на ttl — новое действие спрашивается заново
+    with pytest.raises(ModelServiceError) as denied:
+        stack.models.chat(ctx, "slide-writer", [{"role": "user", "content": "слайд"}])
+    assert denied.value.code == "forbidden"
+
+
+def test_backend_token_from_unknown_key_is_rejected(stack: Stack) -> None:
+    ctx = running(stack)
+    forged = McpModelClient(stack.settings.mcp_url, signer("mcp"))  # не backend и не worker
+    with pytest.raises(ModelServiceError) as error:
+        forged.chat(ctx, "orchestrator", [{"role": "user", "content": "x"}])
+    assert error.value.code == "mcp_error"
 
 
 @pytest.mark.parametrize("model", [Plan, SlideSpec, EditPlan])
@@ -135,19 +148,14 @@ def test_fake_mode_output_is_valid_for_backend_schemas(model: Any) -> None:
     json.dumps(data, ensure_ascii=False)
 
 
-def test_llm_unavailable_gives_clear_error_and_stores_nothing() -> None:
-    import httpx
-
-    def down(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("llm down")
-
+def test_mcp_unavailable_gives_clear_error_and_stores_nothing() -> None:
     files = MemoryFileStore()
-    models = HttpModelClient(
-        "http://llm",
-        TOKEN,
-        client=httpx.Client(transport=httpx.MockTransport(down), base_url="http://llm"),
+    models = McpModelClient("http://127.0.0.1:9", signer("backend"), timeout_s=2)
+    settings = BackendSettings(
+        env="test",
+        jwt_secret=SecretStr("s" * 40),
+        service_jwt_private_key=SecretStr(private_key("backend")),
     )
-    settings = BackendSettings(env="test", jwt_secret=SecretStr("s" * 40))
     backend = TestClient(
         create_backend(
             settings,
@@ -163,5 +171,32 @@ def test_llm_unavailable_gives_clear_error_and_stores_nothing() -> None:
         files=[("files", ("a.pdf", b"%PDF-1.7 x", "application/pdf"))],
         headers={"Authorization": f"Bearer {token.json()['access_token']}"},
     )
-    assert (response.status_code, response.json()["code"]) == (503, "llm_unavailable")
+    assert response.status_code == 503
+    assert response.json()["code"] in ("mcp_unavailable", "mcp_error")
     assert files.objects == {}
+
+
+def test_full_generation_through_the_chain(stack: Stack) -> None:
+    """Сценарий 1 целиком: задача → очередь (в тесте — сразу) → граф → mcp → llm → .pptx."""
+    stack.container.autostart = True
+    headers = stack.login()
+    created = stack.backend.post(
+        "/jobs", data={"text": "Доклад про чай на 3 слайда"}, headers=headers
+    )
+    assert created.status_code == 201, created.text
+    job = stack.backend.get(f"/jobs/{created.json()['id']}", headers=headers).json()
+    assert job["status"] == "succeeded", job["error"]
+    presentation = stack.backend.get(f"/presentations/{job['presentation_id']}", headers=headers)
+    version = presentation.json()["versions"][0]
+    file = stack.backend.get(f"/versions/{version['id']}/file", headers=headers)
+    assert file.status_code == 200
+    assert file.content[:2] == b"PK"
+    roles = {e.role for e in stack.usage.entries}
+    assert roles == {"orchestrator", "slide-writer"}
+    assert {e.owner_id for e in stack.usage.entries} == {job_owner(stack)}
+
+
+def job_owner(stack: Stack) -> str:
+    user = stack.container.repo.get_user_by_login("alice")
+    assert user is not None
+    return user.owner_id

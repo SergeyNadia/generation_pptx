@@ -4,8 +4,8 @@ import json
 from decimal import Decimal
 
 import pytest
-from llm_service.masking import mask_payload, mask_text
 from llm_service.tracing import LangfuseTracer, TraceEvent
+from pptxgen_contracts.masking import mask_payload, mask_text
 
 
 @pytest.mark.parametrize(

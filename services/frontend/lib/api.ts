@@ -92,9 +92,22 @@ export const api = {
   rollback: (id: string, versionId: string) =>
     request<PresentationOut>(`/presentations/${id}/rollback`, json({ version_id: versionId })),
   edit: (id: string, text: string) => request<JobOut>(`/presentations/${id}/edit`, json({ text })),
-  download: (versionId: string) => request<{ url: string; expires_in: number }>(`/versions/${versionId}/download`),
-  previews: (versionId: string) => request<{ urls: string[]; expires_in: number }>(`/versions/${versionId}/previews`),
+  /** Адреса файлов — пути backend; браузер берёт их через BFF (свой origin, cookie сессии). */
+  download: async (versionId: string) => {
+    const link = await request<{ url: string }>(`/versions/${versionId}/download`);
+    return { url: viaBff(link.url) };
+  },
+  previews: async (versionId: string) => {
+    const links = await request<{ urls: string[] }>(`/versions/${versionId}/previews`);
+    return { urls: links.urls.map(viaBff) };
+  },
 };
+
+/** Путь backend → путь BFF (`/versions/…` → `/api/backend/versions/…`); чужие адреса — нет. */
+export function viaBff(path: string): string {
+  if (!path.startsWith("/versions/")) throw new Error("неожиданный адрес файла");
+  return `/api/backend${path}`;
+}
 
 /** Создание задачи с файлами: XMLHttpRequest, потому что fetch не сообщает прогресс загрузки. */
 export function submitJob(

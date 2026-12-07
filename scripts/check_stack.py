@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Проверка поднятого стека pptxgen: семь сервисов healthy, сети по матрице 3.5, секреты.
+"""Проверка поднятого стека pptxgen: сервисы и реплики healthy, сети, секреты, балансировка.
 
 Запуск из корня репозитория после `docker compose up -d --build --wait`:
 
-    python scripts/check_stack.py                       # 7 healthy, сети, секреты
+    python scripts/check_stack.py                       # сервисы, сети, секреты, балансировщики
     python scripts/check_stack.py --persistence full    # данные переживают down/up
 
 Нужны только Python 3.10+ и Docker CLI (без зависимостей). Код выхода 0 — всё в порядке.
@@ -17,7 +17,21 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
-EXPECTED_SERVICES = {"frontend", "backend", "postgres", "mcp", "llm", "qdrant", "seaweedfs"}
+EXPECTED_SERVICES = {
+    "frontend",
+    "api-lb",
+    "backend",
+    "worker",
+    "postgres",
+    "redis",
+    "mcp-lb",
+    "mcp",
+    "llm-lb",
+    "llm",
+    "qdrant",
+    "seaweedfs",
+}
+SCALED = {"backend", "worker", "mcp", "llm"}
 INTERNET = ("1.1.1.1", 443)  # без DNS: проверяем сам выход наружу
 
 PY_TCP = (
@@ -35,11 +49,12 @@ NODE_TCP = (
 )
 PY_ENV = "import json,os;print(json.dumps(sorted(os.environ)))"
 
-# Какие переменные не должны попасть в окружение сервиса (разделы 2.4 и 6).
+# Какие переменные не должны попасть в окружение сервиса (разделы 2.4 и 6, замечания п. 2–4).
 FORBIDDEN_ENV = {
-    "backend": ("OPENROUTER", "LANGFUSE", "QDRANT", "IMAGE_BANK", "MCP_SERVICE_TOKEN"),
-    "llm": ("QDRANT", "S3_", "JWT_SECRET", "IMAGE_BANK"),
-    "mcp": ("OPENROUTER", "LANGFUSE", "JWT_SECRET", "LLM_DB_PASSWORD", "APP_DB_PASSWORD"),
+    "backend": ("OPENROUTER", "LANGFUSE", "QDRANT", "IMAGE_BANK", "LLM_URL", "LLM_DB"),
+    "worker": ("OPENROUTER", "LANGFUSE", "QDRANT", "IMAGE_BANK", "LLM_URL", "JWT_SECRET"),
+    "llm": ("QDRANT", "S3_", "JWT_SECRET", "IMAGE_BANK", "SERVICE_JWT_PRIVATE_KEY", "MCP_URL"),
+    "mcp": ("OPENROUTER", "JWT_SECRET", "LLM_DB_PASSWORD", "APP_DB_PASSWORD"),
 }
 
 
@@ -58,30 +73,96 @@ class Probe:
 
 
 PROBES = [
-    # backend: postgres, seaweedfs, llm — да; mcp, qdrant, интернет — нет
+    # frontend (замечание п. 1): только балансировщик backend и реплики backend
+    Probe("frontend", "api-lb", 8000, True),
+    Probe("frontend", "backend", 8000, True),
+    Probe("frontend", "seaweedfs", 8333, False),
+    Probe("frontend", "mcp", 8100, False),
+    Probe("frontend", "llm", 8200, False),
+    Probe("frontend", "postgres", 5432, False),
+    Probe("frontend", *INTERNET, False),
+    # backend: postgres, seaweedfs, redis, mcp — да; llm, qdrant, интернет — нет (п. 2)
     Probe("backend", "postgres", 5432, True),
     Probe("backend", "seaweedfs", 8333, True),
-    Probe("backend", "llm", 8200, True),
-    Probe("backend", "mcp", 8100, False),
+    Probe("backend", "redis", 6379, True),
+    Probe("backend", "mcp-lb", 8100, True),
+    Probe("backend", "llm", 8200, False),
+    Probe("backend", "llm-lb", 8200, False),
     Probe("backend", "qdrant", 6333, False),
     Probe("backend", *INTERNET, False),
-    # llm: postgres, mcp, интернет — да; qdrant и seaweedfs напрямую — нет
-    Probe("llm", "postgres", 5432, True),
-    Probe("llm", "mcp", 8100, True),
-    Probe("llm", "qdrant", 6333, False),
-    Probe("llm", "seaweedfs", 8333, False),
-    Probe("llm", *INTERNET, True, hard=False),
-    # mcp: qdrant, seaweedfs, интернет (find_image) — да; postgres — нет
+    # worker: как backend, но без входа снаружи
+    Probe("worker", "postgres", 5432, True),
+    Probe("worker", "redis", 6379, True),
+    Probe("worker", "mcp-lb", 8100, True),
+    Probe("worker", "llm-lb", 8200, False),
+    Probe("worker", "qdrant", 6333, False),
+    Probe("worker", *INTERNET, False),
+    # mcp: backend (права), llm-lb, qdrant, seaweedfs, redis, интернет — да; postgres — нет
+    Probe("mcp", "backend", 8000, True),
+    Probe("mcp", "llm-lb", 8200, True),
     Probe("mcp", "qdrant", 6333, True),
     Probe("mcp", "seaweedfs", 8333, True),
+    Probe("mcp", "redis", 6379, True),
     Probe("mcp", "postgres", 5432, False),
     Probe("mcp", *INTERNET, True, hard=False),
-    # frontend: только backend и seaweedfs через сеть front; без интернета
-    Probe("frontend", "backend", 8000, True),
-    Probe("frontend", "postgres", 5432, False),
-    Probe("frontend", "llm", 8200, False),
-    Probe("frontend", *INTERNET, False),
+    # llm: postgres, redis, интернет — да; qdrant, seaweedfs, backend — нет
+    Probe("llm", "postgres", 5432, True),
+    Probe("llm", "redis", 6379, True),
+    Probe("llm", "qdrant", 6333, False),
+    Probe("llm", "seaweedfs", 8333, False),
+    Probe("llm", "backend", 8000, False),
+    Probe("llm", *INTERNET, True, hard=False),
 ]
+
+# Балансировка: несколько запросов через балансировщик, разные адреса реплик в X-Upstream.
+PY_UPSTREAMS = (
+    "import sys, urllib.request\n"
+    "seen = set()\n"
+    "for _ in range(int(sys.argv[2])):\n"
+    "    with urllib.request.urlopen(sys.argv[1], timeout=5) as r:\n"
+    "        seen.add(r.headers.get('X-Upstream', ''))\n"
+    "print(len(seen - {''}))\n"
+)
+NODE_UPSTREAMS = (
+    "const [url,n]=process.argv.slice(1);const seen=new Set();"
+    "(async()=>{for(let i=0;i<+n;i++){const r=await fetch(url);"
+    "seen.add(r.headers.get('x-upstream')||'');}seen.delete('');console.log(seen.size)})()"
+    ".catch(()=>{console.log(0)})"
+)
+BALANCERS = [
+    # (откуда, адрес, сервис-реплики)
+    ("frontend", "http://api-lb:8000/health", "backend"),
+    ("backend", "http://mcp-lb:8100/health", "mcp"),
+    ("mcp", "http://llm-lb:8200/health", "llm"),
+]
+# Межсервисный JWT: без токена mcp не пускает, /internal снаружи не виден.
+PY_STATUS = (
+    "import sys, urllib.request, urllib.error\n"
+    "req = urllib.request.Request(sys.argv[1], data=b'{}', method='POST',\n"
+    "    headers={'Content-Type': 'application/json', 'Accept': 'application/json'})\n"
+    "try:\n"
+    "    print(urllib.request.urlopen(req, timeout=5).status)\n"
+    "except urllib.error.HTTPError as e:\n"
+    "    print(e.code)\n"
+)
+STATUS_CHECKS = [
+    ("backend", "http://mcp-lb:8100/mcp", 401, "mcp без JWT"),
+    ("mcp", "http://llm-lb:8200/v1/chat", 401, "llm без JWT"),
+    ("mcp", "http://backend:8000/internal/authz/check", 401, "права без JWT"),
+]
+NODE_STATUS = (
+    "fetch(process.argv[1],{method:'POST',body:'{}',headers:{'content-type':'application/json'}})"
+    ".then(r=>console.log(r.status)).catch(()=>console.log(0))"
+)
+# ACL Redis: пользователь mcp не видит очередь задач.
+PY_REDIS_ACL = (
+    "import os, redis\n"
+    "c = redis.Redis.from_url(os.environ['REDIS_URL'], socket_timeout=3)\n"
+    "try:\n"
+    "    c.xlen('q:jobs'); print('open')\n"
+    "except redis.exceptions.NoPermissionError:\n"
+    "    print('denied')\n"
+)
 
 
 def run(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
@@ -107,6 +188,22 @@ def probe_open(probe: Probe) -> bool:
         cmd = ["python", "-c", PY_TCP, probe.host, str(probe.port)]
     result = run(["docker", "compose", "exec", "-T", probe.source, *cmd], timeout=30)
     return result.returncode == 0
+
+
+def exec_output(service: str, *cmd: str) -> str:
+    result = run(["docker", "compose", "exec", "-T", service, *cmd], timeout=60)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def expected_replicas() -> dict[str, int]:
+    result = run(["docker", "compose", "config", "--format", "json"])
+    if result.returncode != 0:
+        return dict.fromkeys(SCALED, 1)
+    services = json.loads(result.stdout).get("services", {})
+    return {
+        name: int((services.get(name, {}).get("deploy") or {}).get("replicas") or 1)
+        for name in SCALED
+    }
 
 
 def container_env(service: str) -> list[str]:
@@ -237,16 +334,20 @@ def main() -> int:
     failures = 0
     warnings = 0
 
-    print("== Сервисы")
-    states = {row.get("Service", ""): row for row in compose_ps()}
+    print("== Сервисы и реплики")
+    rows = compose_ps()
+    replicas = expected_replicas()
+    by_service: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        by_service.setdefault(row.get("Service", ""), []).append(row)
     for name in sorted(EXPECTED_SERVICES):
-        row = states.get(name)
-        state = (row or {}).get("State", "нет")
-        health = (row or {}).get("Health", "")
-        ok = state == "running" and health == "healthy"
+        found = by_service.get(name, [])
+        healthy = sum(r.get("State") == "running" and r.get("Health") == "healthy" for r in found)
+        need = replicas.get(name, 1)
+        ok = healthy >= need and healthy == len(found)
         failures += not ok
-        print(f"  [{'OK' if ok else 'FAIL'}] {name}: {state} {health}".rstrip())
-    extra = set(states) - EXPECTED_SERVICES
+        print(f"  [{'OK' if ok else 'FAIL'}] {name}: healthy {healthy}/{need}")
+    extra = set(by_service) - EXPECTED_SERVICES
     if extra:
         failures += 1
         print(f"  [FAIL] лишние сервисы: {sorted(extra)}")
@@ -267,6 +368,38 @@ def main() -> int:
         else:
             mark, warnings = "WARN", warnings + 1
         print(f"  [{mark}] {probe.label}: {actual} (ожидалось: {expected})")
+
+    print("\n== Балансировщики (замечания п. 5–6)")
+    for source, url, upstream in BALANCERS:
+        need = min(2, replicas.get(upstream, 1))
+        if source == "frontend":
+            out = exec_output(source, "node", "-e", NODE_UPSTREAMS, url, "12")
+        else:
+            out = exec_output(source, "python", "-c", PY_UPSTREAMS, url, "12")
+        seen = int(out) if out.isdigit() else 0
+        ok = seen >= need
+        failures += not ok
+        print(f"  [{'OK' if ok else 'FAIL'}] {url}: реплик ответило {seen} (нужно ≥ {need})")
+
+    print("\n== JWT между сервисами (замечание п. 4)")
+    for source, url, expected, label in STATUS_CHECKS:
+        out = exec_output(source, "python", "-c", PY_STATUS, url)
+        ok = out == str(expected)
+        failures += not ok
+        print(f"  [{'OK' if ok else 'FAIL'}] {label}: {out or 'нет ответа'} (ожидалось {expected})")
+    out = exec_output(
+        "frontend", "node", "-e", NODE_STATUS, "http://api-lb:8000/internal/authz/check"
+    )
+    ok = out == "404"
+    failures += not ok
+    print(f"  [{'OK' if ok else 'FAIL'}] /internal через api-lb: {out} (ожидалось 404)")
+
+    print("\n== ACL Redis")
+    acl = exec_output("mcp", "python", "-c", PY_REDIS_ACL)
+    failures += acl != "denied"
+    print(
+        f"  [{'OK' if acl == 'denied' else 'FAIL'}] mcp → очередь задач q:*: {acl or 'нет ответа'}"
+    )
 
     print("\n== Секреты в окружении контейнеров")
     for service, prefixes in FORBIDDEN_ENV.items():

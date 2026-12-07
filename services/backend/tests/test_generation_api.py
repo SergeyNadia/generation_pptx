@@ -1,8 +1,8 @@
 """Этап 7, e2e в режиме fake: сценарии 1 и 3 выдают .pptx через API.
 
-POST /jobs → роутер → граф генерации (сразу, InlineExecutor) → GET /jobs/{id} →
-GET /presentations/{id} → GET /versions/{id}/download. Плюс отказ по бюджету и продолжение
-упавшей задачи через POST /jobs/{id}/resume.
+POST /jobs → роутер → граф генерации (сразу, InlineQueue) → GET /jobs/{id} →
+GET /presentations/{id} → GET /versions/{id}/file (файл отдаёт backend). Плюс отказ
+по бюджету и продолжение упавшей задачи через POST /jobs/{id}/resume.
 """
 
 from typing import Any
@@ -59,9 +59,13 @@ def download(
     link = client.get(f"/versions/{presentation['current_version_id']}/download", headers=headers)
     assert link.status_code == 200
     url = link.json()["url"]
-    assert url.startswith("memory://pptxgen/versions/")
-    key = url.removeprefix("memory://pptxgen/").split("?", 1)[0]
-    return describe(container.files.get(key))
+    assert url == f"/versions/{presentation['current_version_id']}/file"
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/vnd.openxmlformats")
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert "filename*=UTF-8''" in response.headers["content-disposition"]
+    return describe(response.content)
 
 
 def test_scenario_1_via_api() -> None:
@@ -144,7 +148,7 @@ def test_engine_parameter_selects_deep_agent() -> None:
 
 
 def test_previews_links_and_isolation() -> None:
-    client, container, headers = make()
+    client, _, headers = make()
     created = client.post("/jobs", data={"text": "Доклад на 3 слайда"}, headers=headers).json()
     job = client.get(f"/jobs/{created['id']}", headers=headers).json()
     presentation = client.get(f"/presentations/{job['presentation_id']}", headers=headers).json()
@@ -156,11 +160,17 @@ def test_previews_links_and_isolation() -> None:
     urls = previews.json()["urls"]
     assert len(urls) == 3
     for number, url in enumerate(urls, start=1):
-        key = url.removeprefix("memory://pptxgen/").split("?", 1)[0]
-        assert key.endswith(f"/{version['id']}/{number:03d}.png")
-        assert container.files.get(key).startswith(b"\x89PNG")
+        assert url == f"/versions/{version['id']}/previews/{number}"
+        image = client.get(url, headers=headers)
+        assert image.status_code == 200
+        assert image.headers["content-type"] == "image/png"
+        assert image.content.startswith(b"\x89PNG")
+        assert "immutable" in image.headers["cache-control"]
+        cached = client.get(url, headers={**headers, "If-None-Match": image.headers["etag"]})
+        assert cached.status_code == 304
+    assert client.get(f"/versions/{version['id']}/previews/4", headers=headers).status_code == 404
     client.post("/auth/register", json={"login": "eve", "password": "password123"})
     token = client.post("/auth/login", json={"login": "eve", "password": "password123"})
     other = {"Authorization": f"Bearer {token.json()['access_token']}"}
-    assert client.get(f"/versions/{version['id']}/previews", headers=other).status_code == 404
-    assert client.get(f"/versions/{version['id']}/download", headers=other).status_code == 404
+    for path in ("previews", "previews/1", "download", "file"):
+        assert client.get(f"/versions/{version['id']}/{path}", headers=other).status_code == 404

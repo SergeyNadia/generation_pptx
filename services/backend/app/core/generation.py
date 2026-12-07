@@ -26,7 +26,8 @@ from app.core.ports import (
     VersionRecord,
 )
 from app.core.pptx_builder import BuildResult, BuiltSlide, build_presentation
-from app.core.prompts import plan_messages, slide_messages
+from app.core.prompt_store import PromptStore
+from app.core.prompts import plan_messages, slide_messages, slide_variables
 from app.core.schemas import Plan, SlideSpec
 from app.core.structured import call_structured
 
@@ -57,6 +58,7 @@ class Generator:
         documents: DocumentPipeline,
         context: ContextBuilder,
         config: GenerationConfig,
+        prompts: PromptStore | None = None,
     ) -> None:
         self.repo = repo
         self.files = files
@@ -64,6 +66,7 @@ class Generator:
         self.documents = documents
         self.context = context
         self.config = config
+        self.prompts = prompts or PromptStore(models)
 
     # ---------------------------------------------------------------- сценарий 3: документы
 
@@ -93,14 +96,16 @@ class Generator:
         def check(plan: Plan) -> None:
             plan.check_max_slides(self.config.max_slides)
 
+        system = self.prompts.get(ctx, "plan.system", max_slides=self.config.max_slides)
         plan, _ = call_structured(
             self.models,
             ctx.at("plan"),
             "orchestrator",
-            plan_messages(request, self.config.max_slides, chunks_xml),
+            plan_messages(system.text, request, chunks_xml),
             Plan,
             self.config.json_retries,
             check,
+            system.ref,
         )
         return plan.model_dump()
 
@@ -132,14 +137,19 @@ class Generator:
                     f"допустимы только {sorted(allowed) or 'пустой список'}"
                 )
 
+        chunks_xml = context.render() if context else None
+        system = self.prompts.get(
+            step, "slide-writer.system", **slide_variables(plan, chunks_xml is not None)
+        )
         spec, attempts = call_structured(
             self.models,
             step,
             "slide-writer",
-            slide_messages(plan, index, request, context.render() if context else None),
+            slide_messages(system.text, plan, index, request, chunks_xml),
             SlideSpec,
             self.config.json_retries,
             check,
+            system.ref,
         )
         spec = filter_spec(spec, self.config.allowed_link_hosts)
         image_key = self._image(step, spec.image_query) if spec.image_query else None

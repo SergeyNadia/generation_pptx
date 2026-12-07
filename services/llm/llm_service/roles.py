@@ -1,6 +1,12 @@
-"""Реестр ролей моделей: роль → base_url, модель, ключ, параметры, требования (раздел 5.2)."""
+"""Реестр ролей моделей: роль → деплойменты (base_url, модель, ключ), параметры, требования.
 
-from dataclasses import dataclass, field
+Замечание п. 6: у роли может быть несколько деплойментов — та же модель под разными ключами,
+у разных провайдеров или разные модели одного уровня. Переменные роли принимают списки через
+запятую (`ORCHESTRATOR_MODEL=a/m1,b/m2`); base_url и ключ — одно значение на все деплойменты
+или столько же значений, сколько моделей. Нагрузку между ними делит `DeploymentPool` (routing.py).
+"""
+
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from pydantic import SecretStr
@@ -19,6 +25,8 @@ class RoleConfig:
     min_context: int
     needs_tools: bool
     needs_structured: bool
+    deployment: str = ""  # имя деплоймента в журнале и /health: «роль#номер»
+    weight: int = 1
 
     @property
     def configured(self) -> bool:
@@ -62,20 +70,57 @@ ROLE_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
-def build_roles(settings: Settings) -> dict[str, RoleConfig]:
+class RoleConfigError(ValueError):
+    """Списки моделей, адресов и ключей роли не согласованы."""
+
+
+def _split(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",")]
+
+
+def build_pools(settings: Settings) -> dict[str, list[RoleConfig]]:
+    """Роль → список деплойментов (первый — основной). Пустая модель — роль не настроена."""
     shared_key = settings.openrouter_api_key
-    roles: dict[str, RoleConfig] = {}
+    pools: dict[str, list[RoleConfig]] = {}
     for name, defaults in ROLE_DEFAULTS.items():
         prefix = name.replace("-", "_")
-        key: SecretStr = getattr(settings, f"{prefix}_api_key")
-        roles[name] = RoleConfig(
-            name=name,
-            base_url=str(getattr(settings, f"{prefix}_base_url")).rstrip("/"),
-            model=str(getattr(settings, f"{prefix}_model")).strip(),
-            api_key=key if key.get_secret_value() else shared_key,
-            **defaults,
-        )
-    return roles
+        models = [m for m in _split(str(getattr(settings, f"{prefix}_model"))) if m] or [""]
+        urls = _split(str(getattr(settings, f"{prefix}_base_url")))
+        key_setting: SecretStr = getattr(settings, f"{prefix}_api_key")
+        keys = _split(key_setting.get_secret_value())
+        weights = _split(str(getattr(settings, f"{prefix}_weights", "") or ""))
+        count = len(models)
+        for label, values in (("BASE_URL", urls), ("API_KEY", keys)):
+            if len(values) not in (1, count):
+                raise RoleConfigError(
+                    f"{prefix.upper()}_{label}: одно значение или {count} — по числу моделей"
+                )
+        pool = []
+        for index, model in enumerate(models):
+            key = keys[index if len(keys) > 1 else 0]
+            weight = weights[index] if index < len(weights) and weights[index] else "1"
+            pool.append(
+                RoleConfig(
+                    name=name,
+                    base_url=urls[index if len(urls) > 1 else 0].rstrip("/"),
+                    model=model,
+                    api_key=SecretStr(key) if key else shared_key,
+                    deployment=f"{name}#{index}",
+                    weight=max(int(weight), 1),
+                    **defaults,
+                )
+            )
+        pools[name] = pool
+    return pools
+
+
+def build_roles(settings: Settings) -> dict[str, RoleConfig]:
+    """Основной (первый) деплоймент каждой роли."""
+    return {name: pool[0] for name, pool in build_pools(settings).items()}
+
+
+def with_model(role: RoleConfig, model: str) -> RoleConfig:
+    return replace(role, model=model)
 
 
 def capability_problems(role: RoleConfig, info: dict[str, Any]) -> list[str]:

@@ -1,8 +1,13 @@
 """Точка входа backend (FastAPI).
 
+Связи backend (замечания преподавателя): frontend → backend (через api-lb); backend → mcp
+(все операции с моделями и инструментами, JWT); mcp → backend /internal/authz/check (права);
+backend → Postgres, SeaweedFS, Redis (очередь задач, общий лимит входа). Задачи выполняет
+сервис worker (тот же образ, `python -m app.worker`), API только ставит их в очередь.
+
 При старте сервис сам готовит данные (раздел 7.1): миграции базы app, таблицы чекпойнтера
-LangGraph в базе checkpoints, бакет в SeaweedFS. /health проверяет все три зависимости
-и отвечает 503, если хоть одна недоступна, — на это опирается healthcheck в compose.
+LangGraph в базе checkpoints, бакет в SeaweedFS, группа потребителей очереди. /health
+проверяет зависимости и отвечает 503, если хоть одна недоступна.
 """
 
 import logging
@@ -15,15 +20,24 @@ from typing import Any
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pptxgen_contracts import HealthResponse
+from pptxgen_contracts import (
+    HealthResponse,
+    ProtectedPath,
+    ServiceJwtMiddleware,
+    ServiceTokenSigner,
+    ServiceTokenVerifier,
+    parse_trusted_keys,
+)
+from pptxgen_contracts.gateway_api import SCOPE_AUTHZ
 from sqlalchemy import Engine
 from starlette.concurrency import run_in_threadpool
 
 from app import __version__
-from app.adapters.llm_client import HttpModelClient
+from app.adapters.mcp_client import McpModelClient
 from app.adapters.s3_filestore import S3FileStore
 from app.adapters.sql_repository import SqlRepository
 from app.api.deps import Container
+from app.api.internal import router as internal_router
 from app.api.models import ErrorDetail, ErrorOut
 from app.api.routes import router
 from app.core.jobs import ConflictError, EmptyRequestError, TextTooLongError
@@ -33,9 +47,11 @@ from app.core.ports import (
     ModelServiceError,
     NotFoundError,
 )
+from app.core.queue import QueueFullError, RedisJobQueue
 from app.db.engine import make_engine, ping
 from app.db.migrate import ping_checkpoints, setup_checkpointer, upgrade
 from app.security.gate import GateError
+from app.security.ratelimit import RedisRateLimiter
 from app.settings import Settings, get_settings
 
 log = logging.getLogger("pptxgen.backend")
@@ -51,6 +67,7 @@ class Resources:
     conninfo: str = ""
     checkpointer: Any = None
     pool: Any = None
+    queue: RedisJobQueue | None = None
 
 
 def make_checkpointer(conninfo: str) -> tuple[Any, Any]:
@@ -76,7 +93,6 @@ def make_checkpointer(conninfo: str) -> tuple[Any, Any]:
 def make_filestore(settings: Settings) -> S3FileStore:
     return S3FileStore(
         endpoint=settings.s3_endpoint,
-        public_endpoint=settings.s3_public_endpoint,
         access_key=settings.s3_access_key.get_secret_value(),
         secret_key=settings.s3_secret_key.get_secret_value(),
         bucket=settings.s3_bucket,
@@ -102,6 +118,11 @@ def startup(settings: Settings, attempts: int = 30, delay_s: float = 2.0) -> Res
             continue
         resources = _resources(engine, conninfo, filestore)
         resources.checkpointer, resources.pool = make_checkpointer(conninfo)
+        redis_url = settings.redis_url.get_secret_value()
+        if redis_url:
+            resources.queue = make_queue(settings, redis_url)
+            resources.queue.ensure_group()
+            resources.checks["redis"] = resources.queue.ping
         return resources
     raise RuntimeError("недостижимо")
 
@@ -115,18 +136,44 @@ def _resources(engine: Engine, conninfo: str, filestore: S3FileStore) -> Resourc
     return Resources(engine=engine, filestore=filestore, checks=checks, conninfo=conninfo)
 
 
+def make_queue(settings: Settings, redis_url: str) -> RedisJobQueue:
+    return RedisJobQueue.from_url(
+        redis_url,
+        max_length=settings.queue_max_length,
+        visibility_s=settings.job_visibility_s,
+        max_deliveries=settings.job_max_deliveries,
+    )
+
+
+def make_models(settings: Settings) -> McpModelClient:
+    signer = ServiceTokenSigner(
+        settings.service_id, settings.service_jwt_private_key.get_secret_value()
+    )
+    return McpModelClient(settings.mcp_url, signer, settings.mcp_timeout_s)
+
+
 def production_container(settings: Settings, resources: Resources) -> Container:
     if resources.engine is None or resources.filestore is None:
         raise RuntimeError("ресурсы не инициализированы")
-    models = HttpModelClient(settings.llm_url, settings.llm_service_token.get_secret_value())
+    limiter = None
+    if resources.queue is not None:
+        limiter = RedisRateLimiter(
+            resources.queue.redis, settings.login_max_attempts, settings.login_window_s
+        )
     return Container(
         settings,
         SqlRepository(resources.engine),
         resources.filestore,
-        models,
+        make_models(settings),
         checkpointer=resources.checkpointer,
-        background=True,
+        background=resources.queue is None,
+        queue=resources.queue,
+        limiter=limiter,
     )
+
+
+def make_verifier(settings: Settings) -> ServiceTokenVerifier:
+    return ServiceTokenVerifier("backend", parse_trusted_keys(settings.trusted_service_keys))
 
 
 def _error(
@@ -171,8 +218,14 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ModelServiceError)
     async def model_service(_: Request, error: ModelServiceError) -> JSONResponse:
-        log.warning("llm: %s", error)
+        log.warning("mcp: %s", error)
         return _error(503, error.code, "сервис моделей недоступен, повторите позже")
+
+    @app.exception_handler(QueueFullError)
+    async def queue_full(_: Request, error: QueueFullError) -> JSONResponse:
+        response = _error(503, "queue_full", "очередь задач переполнена, задача запустится позже")
+        response.headers["Retry-After"] = "30"
+        return response
 
 
 def install_body_limit(app: FastAPI, max_bytes: int) -> None:
@@ -213,8 +266,9 @@ def create_app(
             yield
         finally:
             current: Container | None = app.state.container
-            if current is not None and current._executor is not None:
-                current._executor.shutdown()
+            shutdown = getattr(current.queue, "shutdown", None) if current else None
+            if callable(shutdown):
+                shutdown()
             if resources.pool is not None:
                 resources.pool.close()
             if resources.engine is not None:
@@ -232,7 +286,13 @@ def create_app(
     )
     install_body_limit(app, settings.max_request_bytes)
     install_error_handlers(app)
+    app.add_middleware(
+        ServiceJwtMiddleware,
+        verifier=make_verifier(settings),
+        protected=(ProtectedPath("/internal", frozenset({"mcp"}), SCOPE_AUTHZ),),
+    )
     app.include_router(router)
+    app.include_router(internal_router)
 
     @app.get("/health", response_model=HealthResponse, tags=["service"])
     def health(response: Response) -> HealthResponse:

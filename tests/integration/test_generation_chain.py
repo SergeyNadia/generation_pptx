@@ -1,8 +1,8 @@
-"""Этап 7, интеграция: генерация через настоящий llm (fake-провайдер) с чекпоинтами в Postgres.
+"""Интеграция: генерация через mcp → llm (fake-провайдер) с чекпоинтами в Postgres.
 
 backend (JobRunner, SqlRepository, PostgresSaver на пуле соединений — как в production) →
-HttpModelClient → llm (/v1/chat по схемам backend, учёт расхода) → mcp. Задача падает на
-втором слайде (llm недоступен), затем продолжается с чекпоинта в базе checkpoints.
+McpModelClient → mcp (права у backend по HTTP) → llm (/v1/chat по схемам backend, учёт
+расхода). Задача падает на втором слайде (mcp недоступен), затем продолжается с чекпоинта.
 """
 
 import uuid
@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from app.adapters.llm_client import HttpModelClient
+from app.adapters.mcp_client import McpModelClient
 from app.adapters.memory import MemoryFileStore
 from app.adapters.sql_repository import SqlRepository
 from app.api.deps import Container
@@ -20,25 +20,15 @@ from app.db import migrate
 from app.db.engine import make_engine
 from app.main import make_checkpointer
 from app.settings import Settings as BackendSettings
-from fastapi.testclient import TestClient
-from llm_service.main import create_app as create_llm
-from llm_service.provider import FakeProvider
-from llm_service.roles import build_roles
-from llm_service.service import LlmService
-from llm_service.settings import Settings as LlmSettings
-from llm_service.tools import LocalToolCaller
-from llm_service.tracing import MemoryTracer
-from llm_service.usage import MemoryUsageStore
-from mcp_service.server import ServiceState, build_server
 from pptxgen_contracts.llm_api import ChatResponse
+from pptxgen_contracts.testing import signer
 from pydantic import SecretStr
+from stack import build_stack
 
 pytestmark = pytest.mark.integration
-TOKEN = "gen-token"
-OWNER = "alice"
 
 
-class Flaky(HttpModelClient):
+class Flaky(McpModelClient):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.fail_step: str | None = "slide:2"
@@ -50,7 +40,7 @@ class Flaky(HttpModelClient):
         self.steps.append(ctx.step)
         if ctx.step == self.fail_step:
             self.fail_step = None
-            raise ModelServiceError("llm_unavailable", "ConnectError")
+            raise ModelServiceError("mcp_unavailable", "ConnectError")
         return super().chat(ctx, role, messages, **kw)
 
 
@@ -67,23 +57,19 @@ def env(pg: Any) -> Iterator[dict[str, Any]]:
     migrate.upgrade(engine)
     migrate.setup_checkpointer(settings.checkpoints_conninfo())
     checkpointer, pool = make_checkpointer(settings.checkpoints_conninfo())
-    usage = MemoryUsageStore()
-    llm_settings = LlmSettings(llm_service_token=SecretStr(TOKEN), llm_provider_mode="fake")
-    service = LlmService(
-        llm_settings,
-        build_roles(llm_settings),
-        FakeProvider(),
-        usage,
-        MemoryTracer(),
-        LocalToolCaller(build_server(ServiceState())),
-    )
-    with TestClient(create_llm(llm_settings, run_startup=False, service=service)) as llm:
-        models = Flaky("http://llm", TOKEN, client=llm)
-        files = MemoryFileStore()
-        container = Container(
-            settings, SqlRepository(engine), files, models, checkpointer=checkpointer
-        )
-        yield {"container": container, "models": models, "usage": usage, "files": files}
+    files = MemoryFileStore()
+    stack = build_stack(files=files, repo=SqlRepository(engine), checkpointer=checkpointer)
+    models = Flaky(stack.settings.mcp_url, signer("backend"), 60)
+    stack.container.models = models
+    owner = stack.user(f"alice-{uuid.uuid4().hex[:6]}")
+    yield {
+        "container": stack.container,
+        "models": models,
+        "usage": stack.usage,
+        "files": files,
+        "owner": owner,
+    }
+    stack.close()
     pool.close()
     engine.dispose()
 
@@ -91,19 +77,20 @@ def env(pg: Any) -> Iterator[dict[str, Any]]:
 def test_generation_resumes_from_postgres_checkpoint(env: dict[str, Any]) -> None:
     container: Container = env["container"]
     models: Flaky = env["models"]
+    OWNER = env["owner"]
     job = container.repo.create_job(OWNER, "Презентация про чай на 3 слайда")
     container.repo.update_job(OWNER, job.id, scenario="generate", status="queued")
 
     first = container.runner().run(OWNER, job.id)
     assert first.status == "failed"
-    assert first.error.startswith("llm_unavailable")
+    assert first.error.startswith("mcp_unavailable")
     assert models.steps == ["plan", "slide:1", "slide:2"]
 
     container.repo.update_job(OWNER, job.id, status="queued")
     second = container.runner().run(OWNER, job.id)  # новый runner — как после перезапуска
     assert second.status == "succeeded", second.error
     assert models.steps[3:] == ["slide:2", "slide:3"]  # план и слайд 1 из чекпоинта
-    assert second.tokens_in > 0  # итог расхода из llm (usage по run_id)
+    assert second.tokens_in > 0  # итог расхода из llm через mcp (usage по run_id)
     run_entries = [e for e in env["usage"].entries if e.run_id == str(second.run_id)]
     assert len(run_entries) == 4  # план + 3 слайда, упавший вызов до llm не дошёл
 
@@ -118,6 +105,7 @@ def test_generation_resumes_from_postgres_checkpoint(env: dict[str, Any]) -> Non
 def test_unknown_job_thread_is_isolated(env: dict[str, Any]) -> None:
     """Чекпоинт привязан к id задачи: новая задача начинает с плана, а не с чужого слайда."""
     container: Container = env["container"]
+    OWNER = env["owner"]
     job = container.repo.create_job(OWNER, "Доклад на 2 слайда")
     container.repo.update_job(OWNER, job.id, scenario="generate", status="queued")
     env["models"].fail_step = None

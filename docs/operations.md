@@ -1,19 +1,33 @@
 # Эксплуатация
 
 Раздел 10.2 контекста: один сервер, `docker compose`, миграции выполняют сами сервисы при
-старте (backend — базы `app` и `checkpoints`, llm — `llm`).
+старте (backend — базы `app` и `checkpoints`, llm — `llm`); реплики стартуют одновременно,
+поэтому миграции идут под advisory-блокировкой Postgres.
 
 ## Состояние
 
 ```bash
-docker compose ps                     # семь healthy
-python scripts/check_stack.py         # сервисы, сети по матрице доступа, секреты
-curl -s localhost:8000/health         # backend: postgres, s3, llm
-docker compose logs -f backend llm    # логи
+docker compose ps                     # двенадцать сервисов, все реплики healthy
+python scripts/check_stack.py         # реплики, балансировщики, JWT, сети, секреты, ACL Redis
+curl -si localhost:8000/health        # backend: postgres, checkpoints, s3, redis; X-Upstream — реплика
+docker compose logs -f backend worker mcp llm
 ```
 
-`/health` у llm показывает роли моделей (`role:<имя>`: ok или причина) и векторы.
-Трейсы и расход — в Langfuse (по `run_id`), сводка расхода — `GET /v1/usage` у llm.
+`/health` у llm (изнутри сети) показывает роли моделей (`role:<имя>`: ok или причина),
+состояние деплойментов пулов и векторы; у mcp — Qdrant, ClamAV, Redis. Трейсы, оценки,
+промпты и датасеты — в Langfuse (по `run_id`), сводка расхода — инструмент mcp `run_usage`.
+
+Очередь задач:
+
+```bash
+docker compose exec redis redis-cli --user backend --pass "$REDIS_BACKEND_PASSWORD" XLEN q:jobs
+docker compose exec redis redis-cli --user backend --pass "$REDIS_BACKEND_PASSWORD" XPENDING q:jobs workers
+docker compose exec redis redis-cli --user backend --pass "$REDIS_BACKEND_PASSWORD" XRANGE q:jobs:dead - +
+```
+
+Задача, которую worker взял и не подтвердил за `JOB_VISIBILITY_S` (упал контейнер),
+забирается другим worker; после `JOB_MAX_DELIVERIES` попыток она уходит в `q:jobs:dead`,
+а задача помечается ошибкой. Продолжение графа после сбоя — с чекпоинта Postgres.
 
 ## Резервные копии
 
@@ -30,8 +44,9 @@ python scripts/check_stack.py
 | Qdrant `chunks` | снимок через mcp (`python -m mcp_service.snapshots`) — ключ Qdrant знает только mcp | `qdrant.snapshot` |
 | SeaweedFS | tar тома `/data` | `seaweedfs.tar` |
 
-- Во время копии frontend, backend и llm остановлены (обычно меньше минуты): три
-  хранилища согласованы между собой. Остальные сервисы работают.
+- Во время копии frontend, backend, worker и llm остановлены (обычно меньше минуты): три
+  хранилища согласованы между собой. Остальные сервисы работают. Redis не копируется: в нём
+  очередь (незавершённые задачи после восстановления помечаются ошибкой), лимиты и кэши.
 - `manifest.json` хранит размеры и SHA-256; `restore` сначала проверяет их и ничего не
   трогает, если копия повреждена.
 - Копия содержит данные пользователей (персональные данные): храните её как рабочую базу,
@@ -78,7 +93,10 @@ python scripts/load_test.py --base-url http://localhost:8000 --users 4 --duratio
 пользователей × 3 задачи): 60 из 60 задач, 0 ошибок, ~265 задач/мин, p95 опроса 0,04 с,
 p95 `register`/`login` ~1,9 с — argon2id намеренно медленный, это предел по входам в
 секунду, а не утечка. Узкое место на настоящих моделях — время ответа провайдера:
-`JOB_WORKERS` задаёт число одновременных задач на процесс backend.
+`JOB_WORKERS` × `WORKER_REPLICAS` — число одновременных задач, `LLM_REPLICAS` и
+деплойменты ролей — пропускная способность моделей. Кэши: векторы запросов в llm (Redis,
+`EMBED_CACHE_TTL_S`), результаты поиска и решения о правах в mcp (сбрасываются при
+переиндексации задачи).
 
 ## Частые проблемы
 
@@ -89,3 +107,7 @@ p95 `register`/`login` ~1,9 с — argon2id намеренно медленны�
 | задачи `budget_exceeded` | поднять `BUDGET_USD` (не выше `MAX_BUDGET_USD` у llm) или упростить запрос |
 | превью не строятся (замечание в версии) | логи mcp: LibreOffice, память контейнера (`mem_limit`) |
 | вход — 429 | 10 неудачных попыток на логин за 5 минут; подождать `Retry-After` |
+| `POST /jobs` — 503 | очередь заполнена (`QUEUE_MAX_LENGTH`): добавить `WORKER_REPLICAS` |
+| операции с моделями — `forbidden: …` | mcp получил отказ от backend: задача завершена, чужой ключ или run_id; при `backend unreachable` — проверить backend и `MCP_JWT_PUBLIC_KEY` |
+| 401 между сервисами | ключи JWT не совпадают: `make env`, затем `docker compose up -d` |
+| `provider_unavailable` | все деплойменты роли на паузе после 429/5xx — `/health` llm, ключи и лимиты провайдера |

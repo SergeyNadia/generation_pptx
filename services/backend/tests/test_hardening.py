@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 from app.security.ratelimit import RateLimiter
 from app.settings import Settings
+from pptxgen_contracts.testing import private_key
 from pydantic import SecretStr
 from test_api import SECRET, make_api
 
@@ -112,7 +113,7 @@ def test_weak_service_key_rejected_in_prod() -> None:
     strong = {"s3_access_key": SecretStr("a" * 20), "s3_secret_key": SecretStr("b" * 20)}
     settings = Settings(
         env="prod",
-        llm_service_token=SecretStr("t" * 40),
+        service_jwt_private_key=SecretStr(private_key("backend")),
         service_access_key=SecretStr("short"),
         **base,
         **strong,
@@ -152,15 +153,11 @@ def test_system_prompts_hold_no_secrets() -> None:
     сервисов и данных других пользователей; защита держится на коде, а не на промпте."""
     import re
 
-    from app.core import agent, prompts
-    from app.eval import judge
+    from app.core import prompts
+    from app.core.prompt_store import BUNDLED
 
-    texts = [
-        value
-        for module in (prompts, agent, judge)
-        for name, value in vars(module).items()
-        if name.isupper() and isinstance(value, str)
-    ]
-    assert len(texts) >= 5
+    texts = [spec.text for spec in BUNDLED.values()]
+    texts += [v for k, v in vars(prompts).items() if k.isupper() and isinstance(v, str)]
+    assert len(texts) >= 7
     for text in texts:
         assert not re.search(r"https?://|sk-|api[_-]?key|token|password|секрет", text, re.I)

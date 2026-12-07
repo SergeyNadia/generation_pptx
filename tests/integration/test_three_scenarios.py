@@ -1,49 +1,41 @@
-"""Этап 9, сквозной прогон: все три сценария через API отдают .pptx и PNG по подписанным ссылкам.
+"""Сквозной прогон: все три сценария через API отдают .pptx и PNG — через backend.
 
 backend (API, SqlRepository в Postgres, S3FileStore в SeaweedFS, PostgresSaver) →
-HttpModelClient → llm (fake-провайдер) → mcp (то же S3, настоящие LibreOffice и Docling,
-Qdrant). Ссылки скачиваются обычным HTTP-запросом, как это сделает браузер.
-Editor-агент сценария 2 — сценарный ответ (fake-провайдер не знает, что править).
+McpModelClient → mcp (права у backend; то же S3, настоящие LibreOffice и Docling, ретривер
+Qdrant) → llm (fake-провайдер). Файлы браузер берёт у backend (замечание п. 1): в S3 он
+не ходит. Editor-агент сценария 2 — сценарный ответ (fake-провайдер не знает, что править).
 """
 
 import io
 import json
 import os
 import shutil
-import urllib.error
-import urllib.request
 import uuid
 import warnings
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from app.adapters.llm_client import HttpModelClient
+from app.adapters.mcp_client import McpModelClient
 from app.adapters.sql_repository import SqlRepository
-from app.api.deps import Container
 from app.core.checks import check_deck
 from app.core.ports import RunContext
 from app.db import migrate
 from app.db.engine import make_engine
-from app.main import create_app, make_checkpointer, make_filestore
+from app.main import make_checkpointer, make_filestore
 from app.settings import Settings
 from fastapi.testclient import TestClient
-from llm_service.main import create_app as create_llm
-from llm_service.provider import FakeProvider
-from llm_service.roles import build_roles
-from llm_service.service import LlmService
-from llm_service.settings import Settings as LlmSettings
-from llm_service.tools import LocalToolCaller
-from llm_service.tracing import MemoryTracer
-from llm_service.usage import MemoryUsageStore
 from mcp_service.parsing import ParseConfig
 from mcp_service.qdrant_store import CollectionSpec, make_client
-from mcp_service.server import ServiceState, build_server
+from mcp_service.retriever import Retriever
+from mcp_service.server import ServiceState
 from mcp_service.storage import S3Storage
 from PIL import Image
 from pptx import Presentation
 from pptxgen_contracts.llm_api import ChatResponse, Usage
+from pptxgen_contracts.testing import signer
 from pydantic import SecretStr
+from stack import build_stack
 
 DOCLING = os.environ.get("TEST_DOCLING_PYTHON", "")
 pytestmark = [
@@ -51,7 +43,6 @@ pytestmark = [
     pytest.mark.skipif(not DOCLING, reason="нет TEST_DOCLING_PYTHON"),
     pytest.mark.skipif(shutil.which("soffice") is None, reason="нет LibreOffice"),
 ]
-TOKEN = "e2e-token"
 DENSE, COLBERT = 64, 16
 REPORT = """<!doctype html><html><body><h1>Годовой отчёт 2025</h1>
 <h2>Финансы</h2><p>Выручка компании выросла на 12% и составила 4,8 млрд рублей благодаря росту
@@ -60,7 +51,7 @@ REPORT = """<!doctype html><html><body><h1>Годовой отчёт 2025</h1>
 наставничества, средняя заработная плата выросла на 9%.</p></body></html>"""
 
 
-class ScriptedEditor(HttpModelClient):
+class ScriptedEditor(McpModelClient):
     def chat(
         self, ctx: RunContext, role: str, messages: list[dict[str, Any]], **kw: Any
     ) -> ChatResponse:
@@ -70,14 +61,6 @@ class ScriptedEditor(HttpModelClient):
                 content=json.dumps(plan, ensure_ascii=False), model="s", usage=Usage()
             )
         return super().chat(ctx, role, messages, **kw)
-
-
-def fetch(url: str) -> tuple[int, bytes]:
-    try:
-        with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310 — тестовый адрес
-            return response.status, response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, b""
 
 
 @pytest.fixture
@@ -92,7 +75,6 @@ def api(pg: Any, s3: Any, qdrant: Any) -> Iterator[tuple[TestClient, dict[str, s
         app_db_password=SecretStr(pg.app_password),
         jwt_secret=SecretStr("s" * 40),
         s3_endpoint=s3.endpoint,
-        s3_public_endpoint=s3.public_endpoint,
         s3_access_key=SecretStr(s3.access_key),
         s3_secret_key=SecretStr(s3.secret_key),
         s3_bucket=bucket,
@@ -113,40 +95,28 @@ def api(pg: Any, s3: Any, qdrant: Any) -> Iterator[tuple[TestClient, dict[str, s
         vectors_config=spec.vectors_config(),
         sparse_vectors_config=spec.sparse_vectors_config(),
     )
+    client_q = make_client(qdrant.url, qdrant.api_key, 6334, prefer_grpc=False)
     state = ServiceState(
         storage=S3Storage(s3.endpoint, s3.access_key, s3.secret_key, bucket),
         parse_config=ParseConfig(python=DOCLING, artifacts="", timeout_s=180),
-        qdrant=make_client(qdrant.url, qdrant.api_key, 6334, prefer_grpc=False),
+        qdrant=client_q,
         collection=spec.name,
         spec=spec,
         tool_timeout_s=180,
     )
-    llm_settings = LlmSettings(
-        llm_service_token=SecretStr(TOKEN),
-        llm_provider_mode="fake",
-        dense_dim=DENSE,
-        colbert_dim=COLBERT,
+    state.retriever = Retriever(None, client_q, spec, state.cache)  # type: ignore[arg-type]
+    stack = build_stack(
+        files=files,
+        repo=SqlRepository(engine),
+        mcp_state=state,
+        checkpointer=checkpointer,
+        autostart=True,
+        llm_settings={"dense_dim": DENSE, "colbert_dim": COLBERT},
     )
-    service = LlmService(
-        llm_settings,
-        build_roles(llm_settings),
-        FakeProvider(),
-        MemoryUsageStore(),
-        MemoryTracer(),
-        LocalToolCaller(build_server(state)),
-    )
-    with TestClient(create_llm(llm_settings, run_startup=False, service=service)) as llm:
-        container = Container(
-            settings,
-            SqlRepository(engine),
-            files,
-            ScriptedEditor("http://llm", TOKEN, client=llm),
-            checkpointer=checkpointer,
-        )
-        client = TestClient(create_app(settings, run_startup=False, container=container))
-        client.post("/auth/register", json={"login": "alice", "password": "password123"})
-        token = client.post("/auth/login", json={"login": "alice", "password": "password123"})
-        yield client, {"Authorization": f"Bearer {token.json()['access_token']}"}
+    stack.container.models = ScriptedEditor(stack.settings.mcp_url, signer("backend"), 180)
+    headers = stack.login()
+    yield stack.backend, headers
+    stack.close()
     admin.delete_collection(spec.name)
     admin.close()
     pool.close()
@@ -161,14 +131,16 @@ def outputs(
     presentation = client.get(f"/presentations/{job['presentation_id']}", headers=headers).json()
     current = presentation["current_version_id"]
     version = next(v for v in presentation["versions"] if v["id"] == current)
-    status, pptx = fetch(client.get(f"/versions/{current}/download", headers=headers).json()["url"])
-    assert status == 200
+    link = client.get(f"/versions/{current}/download", headers=headers).json()["url"]
+    response = client.get(link, headers=headers)  # файл отдаёт backend, а не S3
+    assert response.status_code == 200
+    pptx = response.content
     links = client.get(f"/versions/{current}/previews", headers=headers).json()["urls"]
     pngs = []
     for url in links:
-        status, png = fetch(url)
-        assert status == 200
-        pngs.append(png)
+        image = client.get(url, headers=headers)
+        assert image.status_code == 200
+        pngs.append(image.content)
     return pptx, pngs, version
 
 
@@ -182,7 +154,7 @@ def assert_previews(pptx: bytes, pngs: list[bytes], version: dict[str, Any]) -> 
             assert low != high  # не пустой кадр
 
 
-def test_all_three_scenarios_give_pptx_and_png_by_links(
+def test_all_three_scenarios_give_pptx_and_png_through_backend(
     api: tuple[TestClient, dict[str, str]],
 ) -> None:
     client, headers = api

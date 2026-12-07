@@ -10,11 +10,11 @@ from typing import Any
 
 import httpx
 import pytest
-from mcp import Client
+from mcp_harness import call
 from mcp_service.antivirus import ClamdScanner, ScannerError, SignatureScanner
 from mcp_service.images import ImageBank, ImageBankConfig, ImageBankError
 from mcp_service.procs import ProcessTimeoutError, run_limited
-from mcp_service.server import ServiceState, build_server
+from mcp_service.server import ServiceState
 from mcp_service.storage import MemoryStorage
 from PIL import Image, ImageChops
 
@@ -26,11 +26,6 @@ EICAR = bytes.fromhex(
 CLAMD_SOCKET = os.environ.get("TEST_CLAMD_SOCKET", "/tmp/clamtest/clamd.sock")
 needs_clamd = pytest.mark.skipif(not Path(CLAMD_SOCKET).exists(), reason="нет clamd")
 needs_soffice = pytest.mark.skipif(shutil.which("soffice") is None, reason="нет LibreOffice")
-
-
-async def call(state: ServiceState, name: str, arguments: dict[str, Any]) -> Any:
-    async with Client(build_server(state)) as client:
-        return await client.call_tool(name, arguments)
 
 
 # ---------------------------------------------------------------- антивирус
@@ -202,7 +197,8 @@ async def test_find_image_happy_path_and_storage() -> None:
     result = await call(
         ServiceState(storage=storage, images=images),
         "find_image",
-        {"query": "кофе", "owner_id": "u1"},
+        {"query": "кофе"},
+        owner="u1",
     )
     data = result.structured_content
     assert data["key"].startswith("images/u1/")

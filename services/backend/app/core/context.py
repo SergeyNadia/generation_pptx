@@ -1,6 +1,6 @@
 """Контекст для слайда в сценарии 3 (разделы 4.4 и 5.2, «Упаковка в 3–4k токенов»).
 
-backend → llm `/v1/search` (chunk_id и score) → тексты из Postgres (только свои чанки этой
+ретривер mcp `retrieve` (chunk_id и score) → тексты из Postgres (только свои чанки этой
 задачи) → токены токенайзером slide-writer → по убыванию score до бюджета, дубли
 отбрасываются → каждый чанк в теге `<chunk>` с коротким id, источником, разделом и страницей.
 
@@ -89,7 +89,9 @@ class ContextBuilder:
             seen.add(record.text_hash)
             unique.append(record)
         counts = (
-            self.models.count_tokens("slide-writer", [r.text for r in unique]) if unique else []
+            self.models.count_tokens(ctx.at("tokens"), "slide-writer", [r.text for r in unique])
+            if unique
+            else []
         )
         chunks: list[ContextChunk] = []
         total = 0

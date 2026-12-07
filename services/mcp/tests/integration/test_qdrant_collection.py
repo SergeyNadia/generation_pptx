@@ -18,6 +18,7 @@ from mcp_service.qdrant_store import (
 )
 from mcp_service.server import create_app
 from mcp_service.settings import Settings
+from pptxgen_contracts.testing import private_key
 from pptxgen_contracts.vectors import COLBERT_VECTOR, DENSE_VECTOR, SPARSE_VECTOR
 from pydantic import SecretStr
 from qdrant_client import AsyncQdrantClient
@@ -142,8 +143,8 @@ def test_mcp_startup_creates_collection_and_reports_health(
 ) -> None:
     name = f"startup_{uuid.uuid4().hex[:10]}"
     settings = Settings(
-        mcp_service_token=SecretStr("t"),
         mcp_allowed_hosts="testserver",
+        service_jwt_private_key=SecretStr(private_key("mcp")),
         qdrant_url=qdrant.url,
         qdrant_api_key=SecretStr(qdrant.api_key),
         qdrant_collection=name,

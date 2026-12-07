@@ -39,7 +39,7 @@ testpaths = [
 ]
 addopts = "--import-mode=importlib -ra --strict-markers -m 'not live and not stack'"
 # Вспомогательные модули тестов: каталог атакующих файлов backend, эталонный набор поиска llm.
-pythonpath = ["services/backend/tests", "services/llm/tests"]
+pythonpath = ["services/backend/tests", "services/llm/tests", "services/mcp/tests", "tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [

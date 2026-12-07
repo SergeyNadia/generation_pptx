@@ -1,8 +1,8 @@
 """Этап 6, интеграция: документ превращается в чанки в Postgres и точки в Qdrant.
 
-backend (DocumentPipeline, HttpModelClient) → llm (/v1/tools/parse_document, /v1/tokens,
-/v1/embed, /v1/index; fake-кодировщики) → mcp (настоящий Docling, общее с backend хранилище
-файлов) → настоящий Qdrant. Затем сценарий 3 получает контекст для слайда.
+backend (DocumentPipeline, McpModelClient) → mcp (права у backend; настоящий Docling, общее
+с backend хранилище файлов; ретривер) → llm (/v1/tokens, /v1/encode; fake-кодировщики) →
+настоящий Qdrant. Затем сценарий 3 получает контекст для слайда.
 Нужны TEST_DOCLING_PYTHON (интерпретатор с Docling), TEST_QDRANT_* и TEST_PG_ADMIN_DSN.
 """
 
@@ -14,7 +14,6 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from app.adapters.llm_client import HttpModelClient
 from app.adapters.memory import MemoryFileStore
 from app.adapters.sql_repository import SqlRepository
 from app.core.context import ContextBuilder
@@ -23,29 +22,19 @@ from app.core.ports import NewDocument, RunContext
 from app.db import migrate
 from app.db.engine import make_engine
 from app.settings import Settings as BackendSettings
-from fastapi.testclient import TestClient
-from llm_service.main import create_app as create_llm
-from llm_service.provider import FakeProvider
-from llm_service.roles import build_roles
-from llm_service.service import LlmService
-from llm_service.settings import Settings as LlmSettings
-from llm_service.tools import LocalToolCaller
-from llm_service.tracing import MemoryTracer
-from llm_service.usage import MemoryUsageStore
 from mcp_service.parsing import ParseConfig
 from mcp_service.qdrant_store import CollectionSpec, make_client
-from mcp_service.server import ServiceState, build_server
-from pptxgen_contracts.storage_keys import validate_key
+from mcp_service.retriever import Retriever
+from mcp_service.server import ServiceState
 from pydantic import SecretStr
+from stack import BackendFilesForMcp, build_stack
 
 DOCLING = os.environ.get("TEST_DOCLING_PYTHON", "")
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(not DOCLING, reason="нет TEST_DOCLING_PYTHON"),
 ]
-TOKEN = "ingest-token"
 DENSE, COLBERT = 64, 16
-OWNER = "alice"
 
 RU = """<!doctype html><html><body>
 <h1>Годовой отчёт 2025</h1>
@@ -82,19 +71,6 @@ def ru_report(regions: int = 120) -> str:
     return RU.format(rows=rows)
 
 
-class SharedFiles:
-    """mcp читает и пишет те же объекты, что backend (как общий бакет SeaweedFS)."""
-
-    def __init__(self, files: MemoryFileStore) -> None:
-        self.files = files
-
-    def get(self, key: str, allowed: tuple[str, ...]) -> bytes:
-        return self.files.get(validate_key(key, allowed))
-
-    def put(self, key: str, data: bytes, content_type: str, allowed: tuple[str, ...]) -> None:
-        self.files.put(validate_key(key, allowed), data, content_type)
-
-
 @pytest.fixture
 def chain(pg: Any, qdrant: Any) -> Iterator[dict[str, Any]]:
     from qdrant_client import QdrantClient
@@ -116,57 +92,57 @@ def chain(pg: Any, qdrant: Any) -> Iterator[dict[str, Any]]:
         vectors_config=spec.vectors_config(),
         sparse_vectors_config=spec.sparse_vectors_config(),
     )
+    client = make_client(qdrant.url, qdrant.api_key, 6334, prefer_grpc=False)
     state = ServiceState(
-        storage=SharedFiles(files),
+        storage=BackendFilesForMcp(files),
         parse_config=ParseConfig(python=DOCLING, artifacts="", timeout_s=180),
-        qdrant=make_client(qdrant.url, qdrant.api_key, 6334, prefer_grpc=False),
+        qdrant=client,
         collection=spec.name,
         spec=spec,
     )
-    settings = LlmSettings(
-        llm_service_token=SecretStr(TOKEN),
-        llm_provider_mode="fake",
-        dense_dim=DENSE,
-        colbert_dim=COLBERT,
+    state.retriever = Retriever(None, client, spec, state.cache)  # type: ignore[arg-type]
+    stack = build_stack(
+        files=files,
+        repo=repo,
+        mcp_state=state,
+        llm_settings={"dense_dim": DENSE, "colbert_dim": COLBERT},
     )
-    service = LlmService(
-        settings,
-        build_roles(settings),
-        FakeProvider(),
-        MemoryUsageStore(),
-        MemoryTracer(),
-        LocalToolCaller(build_server(state)),
-    )
-    with TestClient(create_llm(settings, run_startup=False, service=service)) as llm:
-        models = HttpModelClient("http://llm", TOKEN, client=llm)
-        job = repo.create_job(OWNER, "Сделай презентацию по документам")
-        yield {
-            "repo": repo,
-            "files": files,
-            "models": models,
-            "job": job,
-            "admin": admin,
-            "spec": spec,
-            "pipeline": DocumentPipeline(repo, files, models),
-        }
+    owner = stack.user(f"alice-{uuid.uuid4().hex[:6]}")
+    job = repo.create_job(owner, "Сделай презентацию по документам")
+    run_id = uuid.uuid4()
+    repo.update_job(owner, job.id, status="running", scenario="from_docs", run_id=run_id)
+    yield {
+        "repo": repo,
+        "files": files,
+        "models": stack.models,
+        "job": job,
+        "owner": owner,
+        "run_id": run_id,
+        "admin": admin,
+        "spec": spec,
+        "pipeline": DocumentPipeline(repo, files, stack.models),
+    }
+    stack.close()
     admin.delete_collection(spec.name)
     admin.close()
     engine.dispose()
 
 
 def upload(chain: dict[str, Any], name: str, content: str) -> uuid.UUID:
-    job = chain["job"]
-    key = f"uploads/{OWNER}/{job.id}/{uuid.uuid4()}.html"
+    job, owner = chain["job"], chain["owner"]
+    key = f"uploads/{owner}/{job.id}/{uuid.uuid4()}.html"
     data = content.encode()
     chain["files"].put(key, data, "text/html")
     doc = chain["repo"].add_document(
-        OWNER, job.id, NewDocument(name, "text/html", len(data), uuid.uuid4().hex * 2, key, "clean")
+        owner, job.id, NewDocument(name, "text/html", len(data), uuid.uuid4().hex * 2, key, "clean")
     )
     return doc.id  # type: ignore[no-any-return]
 
 
 def ctx(chain: dict[str, Any]) -> RunContext:
-    return RunContext(OWNER, uuid.uuid4(), chain["job"].id, Decimal("0.20"), step="ingest")
+    return RunContext(
+        chain["owner"], chain["run_id"], chain["job"].id, Decimal("0.20"), step="ingest"
+    )
 
 
 def qdrant_count(chain: dict[str, Any]) -> int:
@@ -187,7 +163,7 @@ def test_documents_to_chunks_points_and_slide_context(chain: dict[str, Any]) -> 
         "Bericht.html": ("rejected", "language"),
         "Отчёт (копия).html": ("rejected", "duplicate"),
     }
-    chunks = chain["repo"].list_chunks(OWNER, chain["job"].id)
+    chunks = chain["repo"].list_chunks(chain["owner"], chain["job"].id)
     assert {c.document_id for c in chunks} == {ru, en}
     assert qdrant_count(chain) == len(chunks)
     tables = [c for c in chunks if c.element_type == "table"]
@@ -196,7 +172,7 @@ def test_documents_to_chunks_points_and_slide_context(chain: dict[str, Any]) -> 
         assert chunk.text.splitlines()[0] == "| Регион | Выручка, млн руб. | Рост |"
         assert chunk.heading_path[-1] == "2. Выручка по регионам"
     assert all(c.token_count <= 512 for c in chunks)
-    by_doc = {d.id: d for d in chain["repo"].list_documents(OWNER, chain["job"].id)}
+    by_doc = {d.id: d for d in chain["repo"].list_documents(chain["owner"], chain["job"].id)}
     assert (by_doc[ru].language, by_doc[en].language) == ("ru", "en")
 
     context = ContextBuilder(chain["repo"], chain["models"], budget_tokens=1500).build(
@@ -211,8 +187,8 @@ def test_documents_to_chunks_points_and_slide_context(chain: dict[str, Any]) -> 
 def test_reprocessing_does_not_duplicate(chain: dict[str, Any]) -> None:
     upload(chain, "Отчёт.html", ru_report())
     chain["pipeline"].run(ctx(chain), chain["job"].id)
-    first = [c.id for c in chain["repo"].list_chunks(OWNER, chain["job"].id)]
+    first = [c.id for c in chain["repo"].list_chunks(chain["owner"], chain["job"].id)]
     points = qdrant_count(chain)
     chain["pipeline"].run(ctx(chain), chain["job"].id)
-    assert [c.id for c in chain["repo"].list_chunks(OWNER, chain["job"].id)] == first
+    assert [c.id for c in chain["repo"].list_chunks(chain["owner"], chain["job"].id)] == first
     assert qdrant_count(chain) == points == len(first)

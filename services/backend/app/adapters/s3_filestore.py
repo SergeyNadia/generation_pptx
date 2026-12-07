@@ -1,8 +1,7 @@
 """FileStore на S3 API (SeaweedFS).
 
-Два адреса (раздел 7.3): внутренний `endpoint` — для работы сервиса, публичный
-`public_endpoint` — только для подписи ссылок. Подпись S3 зависит от хоста, поэтому ссылка,
-подписанная внутренним адресом seaweedfs:8333, в браузере не откроется.
+Хранилище видят только backend, worker и mcp (замечание п. 1): браузер получает .pptx и PNG
+от backend через frontend, подписанных ссылок наружу нет, порт SeaweedFS не публикуется.
 """
 
 from typing import TYPE_CHECKING
@@ -44,7 +43,6 @@ class S3FileStore:
         self,
         *,
         endpoint: str,
-        public_endpoint: str,
         access_key: str,
         secret_key: str,
         bucket: str,
@@ -52,7 +50,6 @@ class S3FileStore:
     ) -> None:
         self.bucket = bucket
         self._s3 = _client(endpoint, access_key, secret_key, region)
-        self._signer = _client(public_endpoint, access_key, secret_key, region)
 
     def ensure_bucket(self) -> None:
         """Создаёт бакет при старте сервиса, если его ещё нет. Повторный вызов безопасен."""
@@ -61,7 +58,12 @@ class S3FileStore:
         except ClientError as error:
             if _status(error) != 404:
                 raise
-            self._s3.create_bucket(Bucket=self.bucket)
+            try:
+                self._s3.create_bucket(Bucket=self.bucket)
+            except ClientError as created:  # реплики стартуют одновременно: бакет уже создан
+                code = created.response.get("Error", {}).get("Code", "")
+                if code not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                    raise
 
     def ping(self) -> None:
         self._s3.head_bucket(Bucket=self.bucket)
@@ -91,14 +93,6 @@ class S3FileStore:
 
     def delete(self, key: str) -> None:
         self._s3.delete_object(Bucket=self.bucket, Key=validate_key(key))
-
-    def presign_get(self, key: str, ttl_s: int, download_name: str | None = None) -> str:
-        """Подписанная ссылка на скачивание с ограниченным сроком жизни (раздел 6)."""
-        params: dict[str, str] = {"Bucket": self.bucket, "Key": validate_key(key)}
-        if download_name:
-            safe_name = download_name.replace('"', "").replace("\\", "")
-            params["ResponseContentDisposition"] = f'attachment; filename="{safe_name}"'
-        return self._signer.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl_s)
 
 
 def _status(error: ClientError) -> int:

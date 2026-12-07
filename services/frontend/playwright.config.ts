@@ -20,7 +20,8 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: "cd ../.. && uv run python scripts/e2e_backend.py --port 8100 --fixtures services/frontend/e2e/fixtures",
+      command:
+        "cd ../.. && uv run --frozen --package pptxgen-backend python scripts/e2e_backend.py --port 8100 --fixtures services/frontend/e2e/fixtures",
       url: "http://127.0.0.1:8100/health",
       reuseExistingServer: false,
       timeout: 120_000,
@@ -28,7 +29,7 @@ export default defineConfig({
     {
       command: "npx next start -p 3100 -H 127.0.0.1",
       url: "http://127.0.0.1:3100/api/health",
-      env: { BACKEND_INTERNAL_URL: "http://127.0.0.1:8100", S3_PUBLIC_ENDPOINT: "http://127.0.0.1:8100" },
+      env: { BACKEND_INTERNAL_URL: "http://127.0.0.1:8100" },
       reuseExistingServer: false,
       timeout: 120_000,
     },

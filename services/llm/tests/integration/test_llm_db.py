@@ -23,7 +23,6 @@ def settings_for(pg: Any) -> Settings:
         pg_host=pg.host,
         pg_port=pg.port,
         llm_db_password=SecretStr(pg.llm_password),
-        llm_service_token=SecretStr("t"),
     )
 
 

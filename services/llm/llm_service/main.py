@@ -1,9 +1,11 @@
-"""Точка входа llm-сервиса (FastAPI) — хаб моделей, инструментов, поиска, учёта и трейсов.
+"""Точка входа llm-сервиса (FastAPI) — сервис моделей (замечание преподавателя, п. 6).
 
-Вызовы /v1/* делает только backend (токен LLM_SERVICE_TOKEN). При старте сервис применяет
-миграции базы llm, проверяет роли у провайдера (контекст, tool calling, structured output)
-и загружает локальные модели векторов (ColBERT, при EMBEDDINGS_BASE_URL=local — dense).
-/health: 503 при недоступной базе; роли и модели, не прошедшие проверку, дают degraded.
+Вызовы /v1/* делает только mcp: JWT (Ed25519, iss=mcp, aud=llm, scope llm). Контекст запуска
+(run_id, owner_id, бюджет, шаг) берётся из токена, а не из тела: его подписал mcp после проверки
+прав у backend. Реплики llm стоят за балансировщиком llm-lb; внутри реплики роли делят нагрузку
+между деплойментами (routing.py). При старте сервис применяет миграции базы llm, проверяет роли
+у провайдера и загружает локальные модели векторов (ColBERT; при EMBEDDINGS_BASE_URL=local —
+dense). /health: 503 при недоступной базе; роли и модели без проверки дают degraded.
 """
 
 import asyncio
@@ -19,30 +21,26 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pptxgen_contracts import HealthResponse, ServiceTokenMiddleware
+from pptxgen_contracts import (
+    HealthResponse,
+    ProtectedPath,
+    ServiceJwtMiddleware,
+    ServiceTokenVerifier,
+    claims_from_scope,
+    parse_trusted_keys,
+)
+from pptxgen_contracts.cache import AsyncCache, MemoryCache, make_cache
+from pptxgen_contracts.gateway_api import SCOPE_LLM
 from pptxgen_contracts.llm_api import (
-    HEADER_BUDGET_USD,
-    HEADER_OWNER_ID,
-    HEADER_RUN_ID,
-    HEADER_STEP,
     ChatRequest,
     ChatResponse,
-    CountResponse,
-    DatasetRequest,
-    EmbedRequest,
-    EmbedResponse,
+    EncodeRequest,
+    EncodeResponse,
     ErrorBody,
-    IndexRequest,
-    IndexResponse,
     RunInfo,
-    ScoresRequest,
-    SearchRequest,
-    SearchResponse,
     TokensRequest,
     TokensResponse,
     ToolCall,
-    ToolRequest,
-    ToolResponse,
     Usage,
     UsageSummary,
 )
@@ -53,11 +51,10 @@ from starlette.concurrency import run_in_threadpool
 from llm_service import __version__
 from llm_service.db.migrate import make_engine, ping, upgrade
 from llm_service.provider import FakeProvider, HttpProvider, Provider, ProviderError, ProviderResult
-from llm_service.roles import RoleConfig, build_roles, capability_problems
+from llm_service.roles import RoleConfig, build_pools, capability_problems
 from llm_service.service import LlmService, ServiceError
 from llm_service.settings import Settings, get_settings
-from llm_service.tools import McpToolCaller, ToolCaller, ToolError
-from llm_service.tracing import LangfuseTracer, NoopTracer, Score, Tracer
+from llm_service.tracing import LangfuseTracer, NoopTracer, Tracer
 from llm_service.usage import UsageStore
 from llm_service.vectors import Encoders, ProviderDense, make_encoders
 
@@ -104,14 +101,22 @@ def startup(settings: Settings, attempts: int = 30, delay_s: float = 2.0) -> Eng
 
 
 async def check_roles(
-    settings: Settings, roles: dict[str, RoleConfig], provider: Provider
+    settings: Settings, pools: dict[str, list[RoleConfig]], provider: Provider
 ) -> dict[str, str]:
-    """Проверка ролей при старте по метаданным моделей у провайдера (раздел 3.4, GET /health)."""
+    """Проверка деплойментов ролей при старте по метаданным моделей у провайдера (/health).
+
+    Ключ статуса — роль (один деплоймент) или «роль#номер» (несколько).
+    """
     if settings.llm_provider_mode == "fake":
-        return dict.fromkeys(roles, "fake")
+        return dict.fromkeys(pools, "fake")
     status: dict[str, str] = {}
     catalogs: dict[str, list[dict[str, Any]]] = {}
-    for name, role in roles.items():
+    items = [
+        (role.name if len(pool) == 1 else role.deployment, role)
+        for pool in pools.values()
+        for role in pool
+    ]
+    for name, role in items:
         if not role.configured:
             status[name] = "not_configured"
             continue
@@ -130,7 +135,7 @@ async def check_roles(
             continue
         problems = capability_problems(role, info)
         status[name] = "ok" if not problems else "fail: " + ", ".join(problems)
-    conflict = judge_family_conflict(roles)
+    conflict = judge_family_conflict(pools)
     if conflict:
         status["judge"] = f"fail: {conflict}"
     return status
@@ -141,19 +146,16 @@ def model_family(model: str) -> str:
     return model.split("/", 1)[0].lower() if "/" in model else model.lower()
 
 
-def judge_family_conflict(roles: dict[str, RoleConfig]) -> str | None:
-    """Судья из того же семейства, что и генератор, завышает оценки «своему» стилю (раздел 5.2)."""
-    judge = roles.get("judge")
-    if judge is None or not judge.configured:
-        return None
+def judge_family_conflict(pools: dict[str, list[RoleConfig]]) -> str | None:
+    """Судья из того же семейства, что и генератор, завышает оценки «своему» стилю (раздел 5.2).
+
+    Проверяются все деплойменты: балансировщик может отдать запрос любому из них."""
+    judges = {model_family(r.model) for r in pools.get("judge", []) if r.configured}
     for name in ("orchestrator", "slide-writer"):
-        other = roles.get(name)
-        if (
-            other is not None
-            and other.configured
-            and model_family(other.model) == model_family(judge.model)
-        ):
-            return f"судья того же семейства, что и {name} ({model_family(judge.model)})"
+        for other in pools.get(name, []):
+            family = model_family(other.model)
+            if other.configured and family in judges:
+                return f"судья того же семейства, что и {name} ({family})"
     return None
 
 
@@ -176,16 +178,30 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(ErrorBody(code=code, message=message).model_dump(), status_code=status)
 
 
-def _run_from_headers(request: Request) -> RunInfo:
+def run_from_request(request: Request) -> RunInfo:
+    """Контекст запуска из JWT mcp: sub — владелец, ctx — run_id, бюджет и шаг."""
+    claims = claims_from_scope(request.scope)
+    if claims is None:
+        raise HTTPException(401, "нужен токен сервиса")
+    ctx = claims.context
     try:
         return RunInfo(
-            run_id=request.headers.get(HEADER_RUN_ID, ""),
-            owner_id=request.headers.get(HEADER_OWNER_ID, ""),
-            budget_usd=Decimal(request.headers.get(HEADER_BUDGET_USD, "0") or "0"),
-            step=request.headers.get(HEADER_STEP, ""),
+            run_id=str(ctx.get("run_id", "")),
+            owner_id=claims.subject,
+            budget_usd=Decimal(str(ctx.get("budget_usd", "0"))),
+            step=str(ctx.get("step", ""))[:120],
         )
     except (ValidationError, ArithmeticError, ValueError) as error:
-        raise HTTPException(400, f"нужны заголовки {HEADER_RUN_ID}, {HEADER_OWNER_ID}") from error
+        raise HTTPException(400, "в токене нет контекста запуска (run_id, budget_usd)") from error
+
+
+def make_verifier(settings: Settings) -> ServiceTokenVerifier:
+    return ServiceTokenVerifier("llm", parse_trusted_keys(settings.trusted_service_keys))
+
+
+def make_llm_cache(settings: Settings) -> AsyncCache:
+    url = settings.redis_url.get_secret_value()
+    return make_cache(url, "llm:") if url else MemoryCache("llm:")
 
 
 def _chat_body(request: ChatRequest) -> dict[str, Any]:
@@ -239,12 +255,13 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resources = Resources()
         provider: Provider | None = None
+        cache: AsyncCache | None = None
         if run_startup:
             engine = await run_in_threadpool(startup, settings)
-            roles = build_roles(settings)
+            pools = build_pools(settings)
+            roles = {name: pool[0] for name, pool in pools.items()}
             provider = make_provider(settings)
-            token = settings.mcp_service_token.get_secret_value()
-            tools: ToolCaller = McpToolCaller(settings.mcp_url, token, settings.mcp_timeout_s)
+            cache = make_llm_cache(settings)
             encoders, vector_status = await run_in_threadpool(load_encoders, settings, roles)
             app.state.service = LlmService(
                 settings,
@@ -252,15 +269,17 @@ def create_app(
                 provider,
                 UsageStore(engine),
                 make_tracer(settings),
-                tools,
                 encoders=encoders,
+                pools=pools,
+                cache=cache,
             )
             resources = Resources(engine=engine, checks={"postgres": lambda: ping(engine)})
-            resources.role_status = await check_roles(settings, roles, provider)
+            resources.role_status = await check_roles(settings, pools, provider)
             resources.vector_status = vector_status
         elif app.state.service is not None:
             current = app.state.service
-            resources.role_status = await check_roles(settings, current.roles, current.provider)
+            pools = {name: [s.role for s in pool.states] for name, pool in current.pools.items()}
+            resources.role_status = await check_roles(settings, pools, current.provider)
         app.state.resources = resources
         try:
             yield
@@ -274,6 +293,8 @@ def create_app(
                 await current_service.encoders.dense.aclose()
             if app.state.service is not None:
                 await asyncio.to_thread(app.state.service.tracer.flush)
+            if cache is not None:
+                await cache.aclose()
             if resources.engine is not None:
                 resources.engine.dispose()
 
@@ -281,9 +302,9 @@ def create_app(
     app.state.resources = Resources()
     app.state.service = service
     app.add_middleware(
-        ServiceTokenMiddleware,
-        token=settings.llm_service_token.get_secret_value(),
-        protected_prefixes=("/v1",),
+        ServiceJwtMiddleware,
+        verifier=make_verifier(settings),
+        protected=(ProtectedPath("/v1", frozenset({"mcp"}), SCOPE_LLM),),
     )
 
     @app.exception_handler(ServiceError)
@@ -294,10 +315,6 @@ def create_app(
     async def provider_error(_: Request, error: ProviderError) -> JSONResponse:
         return _error(error.http_status, error.code, str(error))
 
-    @app.exception_handler(ToolError)
-    async def tool_error(_: Request, error: ToolError) -> JSONResponse:
-        return _error(502, error.code, str(error))
-
     def svc(request: Request) -> LlmService:
         current: LlmService | None = request.app.state.service
         if current is None:
@@ -306,7 +323,9 @@ def create_app(
 
     @app.post("/v1/chat", tags=["models"])
     async def chat(body: ChatRequest, request: Request) -> ChatResponse:
-        result = await svc(request).chat(body.role, _chat_body(body), body.run)
+        run = run_from_request(request)
+        prompt = body.prompt.model_dump() if body.prompt else None
+        result = await svc(request).chat(body.role, _chat_body(body), run, prompt)
         return ChatResponse(
             content=result.content,
             tool_calls=[
@@ -319,6 +338,7 @@ def create_app(
             ],
             finish_reason=result.finish_reason,
             model=result.model,
+            deployment=str(result.raw.get("_deployment", "")),
             usage=Usage(
                 tokens_in=result.tokens_in,
                 tokens_out=result.tokens_out,
@@ -328,8 +348,8 @@ def create_app(
 
     @app.post("/v1/chat/completions", tags=["models"])
     async def chat_completions(request: Request) -> JSONResponse:
-        """OpenAI-совместимый вход: model = роль, контекст запуска — в заголовках X-*."""
-        run = _run_from_headers(request)
+        """OpenAI-совместимый вход: model = роль, контекст запуска — в JWT от mcp."""
+        run = run_from_request(request)
         try:
             body = json.loads(await request.body())
         except ValueError as error:
@@ -353,59 +373,21 @@ def create_app(
     def tokens(body: TokensRequest, request: Request) -> TokensResponse:
         return svc(request).tokens(body.role, body.texts)
 
-    @app.post("/v1/eval/scores", tags=["eval"])
-    async def scores(body: ScoresRequest, request: Request) -> CountResponse:
-        """Оценки eval-прогона → Langfuse (llm — единственный вход в Langfuse)."""
-        tracer = svc(request).tracer
-        for item in body.scores:
-            tracer.score(Score(body.run.run_id, item.name, item.value, item.comment))
-        tracer.flush()
-        return CountResponse(count=len(body.scores))
-
-    @app.post("/v1/eval/datasets", tags=["eval"])
-    async def datasets(body: DatasetRequest, request: Request) -> CountResponse:
-        tracer = svc(request).tracer
-        await run_in_threadpool(
-            tracer.dataset, body.name, [item.model_dump() for item in body.items]
-        )
-        tracer.flush()
-        return CountResponse(count=len(body.items))
+    @app.post("/v1/encode", tags=["vectors"])
+    async def encode(body: EncodeRequest, request: Request) -> EncodeResponse:
+        """dense, sparse и ColBERT для ретривера mcp (запись и поиск в Qdrant делает mcp)."""
+        run = run_from_request(request)
+        return await svc(request).encode(body.texts, body.mode, body.kinds, run)
 
     @app.get("/v1/usage", tags=["usage"])
-    async def usage(run_id: str, request: Request) -> UsageSummary:
-        owner = request.headers.get(HEADER_OWNER_ID, "")
-        if not owner:
-            raise HTTPException(400, f"нужен заголовок {HEADER_OWNER_ID}")
-        return await svc(request).summary(run_id, owner)
+    async def usage(request: Request) -> UsageSummary:
+        run = run_from_request(request)
+        return await svc(request).summary(run.run_id, run.owner_id)
 
-    @app.post("/v1/runs/{run_id}/finish", tags=["usage"])
-    async def finish(run_id: str, request: Request) -> UsageSummary:
-        owner = request.headers.get(HEADER_OWNER_ID, "")
-        if not owner:
-            raise HTTPException(400, f"нужен заголовок {HEADER_OWNER_ID}")
-        return await svc(request).finish(run_id, owner)
-
-    @app.post("/v1/tools/{name}", tags=["tools"])
-    async def tool(name: str, body: ToolRequest, request: Request) -> ToolResponse:
-        result = await svc(request).tool(name, body.arguments, body.run)
-        return ToolResponse(name=name, result=result)
-
-    @app.post("/v1/embed", tags=["vectors"])
-    async def embed(body: EmbedRequest, request: Request) -> EmbedResponse:
-        vectors, used, model = await svc(request).embed(body.texts, body.mode, body.run)
-        return EmbedResponse(vectors=vectors, model=model, usage=used)
-
-    @app.post("/v1/index", tags=["vectors"])
-    async def index(body: IndexRequest, request: Request) -> IndexResponse:
-        indexed, deleted, used = await svc(request).index(
-            body.chunks, body.run, body.replace_documents
-        )
-        return IndexResponse(indexed=indexed, deleted=deleted, usage=used)
-
-    @app.post("/v1/search", tags=["vectors"])
-    async def search(body: SearchRequest, request: Request) -> SearchResponse:
-        hits, used = await svc(request).search(body, body.run)
-        return SearchResponse(results=hits, strategy=body.strategy, usage=used)
+    @app.post("/v1/runs/finish", tags=["usage"])
+    async def finish(request: Request) -> UsageSummary:
+        run = run_from_request(request)
+        return await svc(request).finish(run.run_id, run.owner_id)
 
     @app.get("/health", response_model=HealthResponse, tags=["service"])
     def health(response: Response) -> HealthResponse:
@@ -426,6 +408,12 @@ def create_app(
         )
         checks.update({f"role:{name}": value for name, value in resources.role_status.items()})
         checks.update({f"vectors:{k}": value for k, value in resources.vector_status.items()})
+        current: LlmService | None = app.state.service
+        if current is not None:
+            for pool in current.pools.values():
+                if len(pool.states) > 1:
+                    for item in pool.snapshot():
+                        checks[f"deployment:{item['deployment']}"] = str(item["status"])
         if not db_ok:
             response.status_code = 503
         status = "fail" if not db_ok else ("ok" if roles_ok else "degraded")

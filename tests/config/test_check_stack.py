@@ -1,4 +1,4 @@
-"""Этап 0: скрипт scripts/check_stack.py согласован с docker-compose.yml и работает на пробах."""
+"""Скрипт scripts/check_stack.py согласован с docker-compose.yml и работает на пробах."""
 
 import importlib.util
 import json
@@ -37,6 +37,19 @@ def networks_of(name: str) -> set[str]:
 
 def test_expected_services_match_compose() -> None:
     assert set(COMPOSE["services"]) == check_stack.EXPECTED_SERVICES
+
+
+def test_balancer_checks_match_compose() -> None:
+    for source, url, upstream in check_stack.BALANCERS:
+        balancer = url.split("//")[1].split(":")[0]
+        assert networks_of(source) & networks_of(balancer), (source, balancer)
+        assert COMPOSE["services"][balancer]["environment"]["LB_UPSTREAM_HOST"] == upstream
+    assert {u for _, _, u in check_stack.BALANCERS} == {"backend", "mcp", "llm"}
+
+
+def test_scaled_services_match_compose() -> None:
+    scaled = {n for n, s in COMPOSE["services"].items() if (s.get("deploy") or {}).get("replicas")}
+    assert scaled == check_stack.SCALED
 
 
 @pytest.mark.parametrize("probe", check_stack.PROBES, ids=lambda p: p.label)

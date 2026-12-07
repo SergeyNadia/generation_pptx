@@ -53,8 +53,8 @@ def test_backup_stops_writers_and_writes_manifest(tmp_path: Path) -> None:
     directory = backup.backup(tmp_path, runner, log=lambda _: None, now=when)
     assert directory.name == "20261207T030405Z"
     calls = joined(runner)
-    assert calls[0] == "docker compose stop frontend backend llm"
-    assert calls[-1] == "docker compose up -d --wait frontend backend llm"
+    assert calls[0] == "docker compose stop frontend backend worker llm"
+    assert calls[-1] == "docker compose up -d --wait frontend backend worker llm"
     middle = calls[1:-1]
     assert [c.split(" -T ")[1].split()[0] for c in middle] == [
         "postgres", "postgres", "postgres", "mcp", "seaweedfs",
@@ -71,7 +71,7 @@ def test_backup_restarts_writers_on_failure(tmp_path: Path) -> None:
     runner = FakeRunner(fail_on="mcp_service.snapshots")
     with pytest.raises(RuntimeError, match="сбой"):
         backup.backup(tmp_path, runner, log=lambda _: None)
-    assert joined(runner)[-1] == "docker compose up -d --wait frontend backend llm"
+    assert joined(runner)[-1] == "docker compose up -d --wait frontend backend worker llm"
 
 
 def test_verify_detects_tampering(tmp_path: Path) -> None:
@@ -94,8 +94,8 @@ def test_restore_feeds_each_file_and_refuses_damaged_copy(tmp_path: Path) -> Non
     runner = FakeRunner()
     backup.restore(directory, runner, log=lambda _: None)
     calls = joined(runner)
-    assert calls[0] == "docker compose stop frontend backend llm"
-    assert calls[-1] == "docker compose up -d --wait frontend backend llm"
+    assert calls[0] == "docker compose stop frontend backend worker llm"
+    assert calls[-1] == "docker compose up -d --wait frontend backend worker llm"
     assert calls.index("docker compose stop seaweedfs") < next(
         i for i, c in enumerate(calls) if "tar -C /data -xf -" in c
     )

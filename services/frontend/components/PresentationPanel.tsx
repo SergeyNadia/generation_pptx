@@ -35,7 +35,14 @@ export function PresentationPanel({ presentationId, onNewJob }: Props) {
 
   async function download(version: VersionOut) {
     const link = await api.download(version.id);
-    window.location.assign(link.url);
+    // Ссылка своего origin с атрибутом download: имя файла задаём сами (кириллица в
+    // Content-Disposition понимается не всеми браузерами), файл отдаёт backend через BFF.
+    const anchor = document.createElement("a");
+    anchor.href = link.url;
+    anchor.download = `${presentation?.title || "presentation"} v${version.version_no}.pptx`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
   }
 
   async function rollback(version: VersionOut) {
@@ -76,7 +83,7 @@ export function PresentationPanel({ presentationId, onNewJob }: Props) {
       )}
       <div className="gallery" aria-label="Слайды">
         {previews.map((url, index) => (
-          // eslint-disable-next-line @next/next/no-img-element -- подписанные ссылки S3, не статика
+          // eslint-disable-next-line @next/next/no-img-element -- PNG от backend через BFF, не статика
           <img key={url} src={url} alt={`Слайд ${index + 1}`} loading="lazy" />
         ))}
         {previews.length === 0 && <p className="muted">Превью нет</p>}

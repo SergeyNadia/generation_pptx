@@ -8,9 +8,11 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator
+from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
@@ -257,33 +259,131 @@ def edit_presentation(
     return JobOut.of(job)
 
 
-@router.get("/versions/{version_id}/previews", tags=["presentations"])
-def preview_links(version_id: uuid.UUID, claims: ClaimsDep, container: ContainerDep) -> PreviewsOut:
-    """Подписанные ссылки на PNG-превью версии (браузер берёт картинки прямо из S3)."""
-    version = container.repo.get_version(claims.owner_id, version_id)
+PPTX_MEDIA = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+# Превью и файл версии не меняются (ключ содержит id версии): браузер может их кэшировать.
+IMMUTABLE = "private, max-age=86400, immutable"
+
+
+def _owned_version(container: ContainerDep, owner_id: str, version_id: uuid.UUID) -> Any:
+    version = container.repo.get_version(owner_id, version_id)
     if version is None:
         raise _not_found()
-    ttl = container.settings.signed_url_ttl_s
-    urls = [
-        container.files.presign_get(preview_key(claims.owner_id, version.id, n), ttl)
-        for n in range(1, version.preview_count + 1)
-    ]
-    return PreviewsOut(urls=urls, expires_in=ttl)
+    return version
+
+
+@router.get("/versions/{version_id}/previews", tags=["presentations"])
+def preview_links(version_id: uuid.UUID, claims: ClaimsDep, container: ContainerDep) -> PreviewsOut:
+    """Адреса PNG-превью версии. Картинки отдаёт backend (замечание п. 1: frontend ходит
+    только в backend), а не хранилище по подписанной ссылке."""
+    version = _owned_version(container, claims.owner_id, version_id)
+    urls = [f"/versions/{version.id}/previews/{n}" for n in range(1, version.preview_count + 1)]
+    return PreviewsOut(urls=urls)
+
+
+@router.get("/versions/{version_id}/previews/{number}", tags=["presentations"])
+def preview_image(
+    version_id: uuid.UUID, number: int, request: Request, claims: ClaimsDep, container: ContainerDep
+) -> Response:
+    version = _owned_version(container, claims.owner_id, version_id)
+    if not 1 <= number <= version.preview_count:
+        raise _not_found()
+    etag = f'"{version.id}-{number}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": IMMUTABLE})
+    try:
+        data = container.files.get(preview_key(claims.owner_id, version.id, number))
+    except KeyError as error:
+        raise _not_found() from error
+    headers = {"ETag": etag, "Cache-Control": IMMUTABLE}
+    return Response(content=data, media_type="image/png", headers=headers)
 
 
 @router.get("/versions/{version_id}/download", tags=["presentations"])
 def download_link(version_id: uuid.UUID, claims: ClaimsDep, container: ContainerDep) -> LinkOut:
-    """Подписанная ссылка на .pptx с ограниченным сроком жизни; файл браузер берёт из S3."""
-    version = container.repo.get_version(claims.owner_id, version_id)
-    if version is None:
-        raise _not_found()
+    """Адрес .pptx версии на backend (файл отдаёт GET /versions/{id}/file)."""
+    version = _owned_version(container, claims.owner_id, version_id)
+    return LinkOut(url=f"/versions/{version.id}/file")
+
+
+@router.get("/versions/{version_id}/file", tags=["presentations"])
+def download_file(version_id: uuid.UUID, claims: ClaimsDep, container: ContainerDep) -> Response:
+    version = _owned_version(container, claims.owner_id, version_id)
     presentation = container.repo.get_presentation(claims.owner_id, version.presentation_id)
     title = (presentation.title if presentation else "") or "presentation"
-    ttl = container.settings.signed_url_ttl_s
-    url = container.files.presign_get(
-        version.file_key, ttl, download_name=f"{title} v{version.version_no}.pptx"
+    try:
+        data = container.files.get(version.file_key)
+    except KeyError as error:
+        raise _not_found() from error
+    headers = {
+        "Content-Disposition": content_disposition(f"{title} v{version.version_no}.pptx"),
+        "Cache-Control": IMMUTABLE,
+    }
+    return Response(content=data, media_type=PPTX_MEDIA, headers=headers)
+
+
+_TRANSLIT = dict(
+    zip(
+        "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+        [
+            "a",
+            "b",
+            "v",
+            "g",
+            "d",
+            "e",
+            "e",
+            "zh",
+            "z",
+            "i",
+            "y",
+            "k",
+            "l",
+            "m",
+            "n",
+            "o",
+            "p",
+            "r",
+            "s",
+            "t",
+            "u",
+            "f",
+            "kh",
+            "ts",
+            "ch",
+            "sh",
+            "shch",
+            "",
+            "y",
+            "",
+            "e",
+            "yu",
+            "ya",
+        ],
+        strict=True,
     )
-    return LinkOut(url=url, expires_in=ttl)
+)
+
+
+def ascii_name(text: str) -> str:
+    """Латиница для filename= (часть браузеров не понимает filename*): «Отчёт» → «Otchet»."""
+    out = []
+    for ch in text:
+        low = ch.lower()
+        if low in _TRANSLIT:
+            latin = _TRANSLIT[low]
+            out.append(latin.capitalize() if ch != low else latin)
+        elif (ch.isascii() and ch.isalnum()) or ch in " .-_":
+            out.append(ch)
+        else:
+            out.append("_")
+    return "".join(out).strip() or "presentation.pptx"
+
+
+def content_disposition(filename: str) -> str:
+    """attachment с латинским именем и именем в UTF-8 (RFC 6266, 5987): кириллица не ломает
+    заголовок, кавычки и разделители пути из названия убираются."""
+    cleaned = "".join(ch for ch in filename if ch.isprintable() and ch not in '"\\/')[:150]
+    return f"attachment; filename=\"{ascii_name(cleaned)}\"; filename*=UTF-8''{quote(cleaned)}"
 
 
 __all__ = ["NotFoundError", "router"]

@@ -5,6 +5,7 @@ description = "Общие Pydantic-контракты API между серви�
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pydantic>=2.14",
+    "pyjwt[crypto]>=2.15",
 ]
 
 [build-system]

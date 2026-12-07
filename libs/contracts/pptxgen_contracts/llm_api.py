@@ -1,9 +1,14 @@
-"""HTTP API llm-сервиса (раздел 3.4): общие модели для llm (сервер) и backend (клиент).
+"""HTTP API llm-сервиса: общие модели для llm (сервер) и mcp (клиент).
 
-Есть два входа для моделей:
-- POST /v1/chat — простой типизированный вызов для backend (этот модуль);
-- POST /v1/chat/completions — совместимый с OpenAI, для LangChain, LangGraph, Deep Agents,
-  RAGAS и DeepEval: в поле `model` передаётся имя роли, контекст запуска — в заголовках.
+Схема вызовов (замечания преподавателя, п. 2 и 6): backend → mcp → llm. llm — сервис моделей:
+роли и их деплойменты, векторы (dense, sparse BM25, ColBERT), подсчёт токенов, бюджет и учёт
+расхода, трейсы генераций. Контекст запуска (run_id, owner_id, бюджет, шаг) llm берёт не из тела
+запроса, а из JWT, который подписал mcp после проверки прав у backend.
+
+Входы для чата:
+- POST /v1/chat — типизированный вызов (инструмент MCP `chat`);
+- POST /v1/chat/completions — совместимый с OpenAI (`model` = имя роли); через шлюз mcp
+  им пользуются Deep Agent, RAGAS и DeepEval.
 """
 
 from decimal import Decimal
@@ -14,16 +19,12 @@ from pydantic import BaseModel, ConfigDict, Field
 Role = Literal["orchestrator", "slide-writer", "embeddings", "judge"]
 CHAT_ROLES: tuple[str, ...] = ("orchestrator", "slide-writer", "judge")
 ROLES: tuple[str, ...] = ("orchestrator", "slide-writer", "embeddings", "judge")
-
-# Заголовки контекста запуска для OpenAI-совместимого входа.
-HEADER_RUN_ID = "X-Run-Id"
-HEADER_OWNER_ID = "X-Owner-Id"
-HEADER_BUDGET_USD = "X-Budget-Usd"
-HEADER_STEP = "X-Step"
+VectorKind = Literal["dense", "sparse", "colbert"]
 
 
 class RunInfo(BaseModel):
-    """Контекст запуска, который backend передаёт с каждым вызовом (RunContext)."""
+    """Контекст запуска. mcp кладёт его в `ctx` JWT для llm; backend — в `ctx` JWT для mcp
+    (без бюджета: бюджет mcp берёт из ответа backend на запрос прав)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -31,6 +32,17 @@ class RunInfo(BaseModel):
     owner_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     budget_usd: Decimal = Field(ge=0, le=100)
     step: str = Field(default="", max_length=120)
+
+
+class PromptRef(BaseModel):
+    """Версия промпта из Langfuse, по которой собран запрос (связь генерации с промптом)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120, pattern=r"^[a-z0-9_.-]+$")
+    version: int | None = Field(default=None, ge=1)
+    label: str = Field(default="", max_length=40)
+    source: Literal["langfuse", "bundled"] = "bundled"
 
 
 class ChatMessage(BaseModel):
@@ -66,7 +78,7 @@ class ChatRequest(BaseModel):
     tool_choice: str | dict[str, Any] | None = None
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int | None = Field(default=None, ge=1, le=32_000)
-    run: RunInfo
+    prompt: PromptRef | None = None
 
 
 class ChatResponse(BaseModel):
@@ -74,6 +86,7 @@ class ChatResponse(BaseModel):
     tool_calls: list[ToolCall] = Field(default_factory=list)
     finish_reason: str | None = None
     model: str
+    deployment: str = ""
     usage: Usage
 
 
@@ -99,41 +112,46 @@ class UsageSummary(BaseModel):
     budget_exceeded_calls: int = 0
 
 
-class ToolRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    arguments: dict[str, Any] = Field(default_factory=dict)
-    run: RunInfo
-
-
-class ToolResponse(BaseModel):
-    name: str
-    result: dict[str, Any]
-
-
 class ErrorBody(BaseModel):
-    """Ошибки llm: budget_exceeded (402), rate_limited (429), provider_error (502),
-    provider_timeout (504), role_not_configured (503), tool_error (502)."""
+    """Ошибки llm и mcp: budget_exceeded (402), forbidden (403), rate_limited (429),
+    provider_error (502), provider_timeout (504), role_not_configured (503), tool_error (502)."""
 
     code: str
     message: str
 
 
-# ---------------------------------------------------------------- векторы и поиск (этап 5)
+# ---------------------------------------------------------------- векторы
 
 
-class EmbedRequest(BaseModel):
+def _dense_only() -> list[VectorKind]:
+    return ["dense"]
+
+
+class EncodeRequest(BaseModel):
+    """Векторы для ретривера mcp: документы (index) или запрос (retrieve)."""
+
     model_config = ConfigDict(extra="forbid")
 
     texts: list[str] = Field(min_length=1, max_length=256)
     mode: Literal["document", "query"] = "document"
-    run: RunInfo
+    kinds: list[VectorKind] = Field(default_factory=_dense_only, min_length=1)
 
 
-class EmbedResponse(BaseModel):
-    vectors: list[list[float]]
-    model: str
-    usage: Usage
+class SparseVector(BaseModel):
+    indices: list[int]
+    values: list[float]
+
+
+class EncodeResponse(BaseModel):
+    dense: list[list[float]] | None = None
+    sparse: list[SparseVector] | None = None
+    colbert: list[dict[str, Any]] | None = None  # float16 base64 (pptxgen_contracts.vectors)
+    model: str = ""
+    cached: int = 0  # сколько dense-векторов взято из кэша (без вызова провайдера)
+    usage: Usage = Field(default_factory=Usage)
+
+
+# ---------------------------------------------------------------- общие модели backend ↔ mcp
 
 
 class IndexChunk(BaseModel):
@@ -147,46 +165,9 @@ class IndexChunk(BaseModel):
     text: str = Field(min_length=1, max_length=20_000, description="путь заголовков + текст")
 
 
-class IndexRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    chunks: list[IndexChunk] = Field(min_length=1, max_length=2000)
-    replace_documents: bool = Field(
-        default=False,
-        description="после записи удалить прочие точки этих документов (переиндексация)",
-    )
-    run: RunInfo
-
-
-class IndexResponse(BaseModel):
-    indexed: int
-    deleted: int = 0
-    usage: Usage
-
-
-class SearchRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    query: str = Field(min_length=1, max_length=4000)
-    job_id: str = Field(min_length=1, max_length=64)
-    top_k: int = Field(default=20, ge=1, le=100)
-    prefetch_k: int = Field(default=50, ge=1, le=500)
-    strategy: Literal["hybrid_colbert", "hybrid", "dense", "sparse"] = "hybrid_colbert"
-    run: RunInfo
-
-
 class SearchHit(BaseModel):
     chunk_id: str
     score: float
-
-
-class SearchResponse(BaseModel):
-    results: list[SearchHit]
-    strategy: str
-    usage: Usage
-
-
-# ---------------------------------------------------------------- оценка (этап 11)
 
 
 class ScoreItem(BaseModel):
@@ -197,13 +178,6 @@ class ScoreItem(BaseModel):
     comment: str = Field(default="", max_length=2000)
 
 
-class ScoresRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    scores: list[ScoreItem] = Field(min_length=1, max_length=200)
-    run: RunInfo
-
-
 class DatasetItemIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -211,13 +185,6 @@ class DatasetItemIn(BaseModel):
     input: dict[str, Any]
     expected_output: dict[str, Any] | None = None
     metadata: dict[str, Any] | None = None
-
-
-class DatasetRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.:-]+$")
-    items: list[DatasetItemIn] = Field(min_length=1, max_length=1000)
 
 
 class CountResponse(BaseModel):

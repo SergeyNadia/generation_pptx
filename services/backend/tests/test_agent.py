@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from app.adapters.memory import FakeModelClient, MemoryFileStore, MemoryRepository
-from app.core.agent import AgentEngine, llm_chat_model
+from app.core.agent import AgentEngine, ServiceJwtAuth, gateway_chat_model
 from app.core.checks import check_deck
 from app.core.context import ContextBuilder
 from app.core.generation import GenerationConfig, Generator
@@ -152,13 +152,34 @@ def test_budget_exceeded_inside_tool_stops_agent() -> None:
     assert env.repo.list_presentations(OWNER) == []
 
 
-def test_agent_model_goes_through_llm_with_run_context() -> None:
+def test_agent_model_goes_through_mcp_gateway_with_fresh_jwt() -> None:
+    """Deep Agent ходит в шлюз mcp (замечание п. 2); на каждый запрос — свежий JWT backend."""
+    import httpx
+    from app.settings import Settings
+    from pptxgen_contracts import ServiceTokenVerifier, parse_trusted_keys
+    from pptxgen_contracts.testing import private_key, trusted
+    from pydantic import SecretStr
+
+    settings = Settings(
+        mcp_url="http://mcp-lb:8100",
+        service_id="worker",
+        service_jwt_private_key=SecretStr(private_key("worker")),
+    )
     ctx = RunContext(OWNER, uuid.uuid4(), uuid.uuid4(), Decimal("0.20"), step="agent")
-    model = llm_chat_model("http://llm:8200", "service-token")(ctx)
+    client = httpx.Client()
+    model = gateway_chat_model(settings, http_client=client)(ctx)
     assert model.model_name == "orchestrator"
-    assert str(model.openai_api_base) == "http://llm:8200/v1"
-    assert model.default_headers["X-Run-Id"] == str(ctx.run_id)
-    assert model.default_headers["X-Owner-Id"] == OWNER
-    assert model.default_headers["X-Budget-Usd"] == "0.20"
+    assert str(model.openai_api_base) == "http://mcp-lb:8100/v1"
     assert model.use_responses_api is False
     assert model.max_retries == 0
+    auth = client.auth
+    assert isinstance(auth, ServiceJwtAuth)
+    request = httpx.Request("POST", "http://mcp-lb:8100/v1/chat/completions")
+    signed = next(auth.auth_flow(request))
+    token = signed.headers["Authorization"].split()[1]
+    verifier = ServiceTokenVerifier("mcp", parse_trusted_keys(trusted("worker")))
+    claims = verifier.verify(token, {"worker"})
+    assert claims.subject == OWNER
+    assert claims.context["run_id"] == str(ctx.run_id)
+    assert claims.context["job_id"] == str(ctx.job_id)
+    assert "budget_usd" not in claims.context  # бюджет mcp берёт у backend, не у вызывающего

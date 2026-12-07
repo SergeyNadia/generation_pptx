@@ -1,16 +1,18 @@
-"""Трейсы Langfuse: один трейс на run_id, внутри — вызовы моделей (generation) и инструментов.
+"""Трейсы Langfuse: один трейс на run_id, внутри — вызовы моделей (generation) и эмбеддингов.
 
-Ключи Langfuse знает только llm. Без ключей работает NoopTracer. Маскирование выполняет
+Трейс общий с mcp: id трейса выводится из run_id одинаково (create_trace_id(seed=run_id)),
+поэтому вызовы инструментов и поиска (их пишет mcp) и генерации (их пишет llm) лежат в одном
+трейсе. Без ключей работает NoopTracer. Маскирование выполняет
 сам SDK через параметр mask (Langfuse 5.x), поэтому в Langfuse не уходит ничего немаскированного.
 Ошибка трейсинга никогда не ломает вызов модели.
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal, Protocol, cast
 
-from llm_service.masking import langfuse_mask
+from pptxgen_contracts.masking import langfuse_mask
 
 log = logging.getLogger("pptxgen.llm.tracing")
 
@@ -29,33 +31,16 @@ class TraceEvent:
     tokens_out: int = 0
     cost_usd: Decimal = Decimal(0)
     error: str | None = None
-
-
-@dataclass(frozen=True)
-class Score:
-    """Оценка запуска (этап 11): метрика, фреймворк и версия рубрики — в имени и комментарии."""
-
-    run_id: str
-    name: str
-    value: float
-    comment: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)  # деплоймент, версия промпта
 
 
 class Tracer(Protocol):
     def record(self, event: TraceEvent) -> None: ...
-    def score(self, score: Score) -> None: ...
-    def dataset(self, name: str, items: list[dict[str, Any]]) -> None: ...
     def flush(self) -> None: ...
 
 
 class NoopTracer:
     def record(self, event: TraceEvent) -> None:
-        return None
-
-    def score(self, score: Score) -> None:
-        return None
-
-    def dataset(self, name: str, items: list[dict[str, Any]]) -> None:
         return None
 
     def flush(self) -> None:
@@ -67,16 +52,6 @@ class MemoryTracer:
 
     def __init__(self) -> None:
         self.events: list[TraceEvent] = []
-        self.scores: list[Score] = []
-        self.datasets: dict[str, list[dict[str, Any]]] = {}
-
-    def score(self, score: Score) -> None:
-        self.scores.append(score)
-
-    def dataset(self, name: str, items: list[dict[str, Any]]) -> None:
-        stored = {item["id"]: item for item in self.datasets.get(name, [])}
-        stored.update({item["id"]: item for item in items})
-        self.datasets[name] = list(stored.values())
 
     def record(self, event: TraceEvent) -> None:
         self.events.append(
@@ -110,7 +85,12 @@ class LangfuseTracer:
 
         try:
             context = TraceContext(trace_id=self.client.create_trace_id(seed=event.run_id))
-            metadata = {"run_id": event.run_id, "owner_id": event.owner_id, "step": event.step}
+            metadata = {
+                **event.metadata,
+                "run_id": event.run_id,
+                "owner_id": event.owner_id,
+                "step": event.step,
+            }
             level: Literal["ERROR", "DEFAULT"] = "ERROR" if event.error else "DEFAULT"
             if event.kind in ("generation", "embedding"):
                 # as_type — Literal в перегрузках SDK; у generation и embedding одинаковые поля
@@ -141,33 +121,6 @@ class LangfuseTracer:
             observation.end()
         except Exception as error:  # трейсинг не должен ломать вызов
             log.warning("langfuse: %s", type(error).__name__)
-
-    def score(self, score: Score) -> None:
-        try:
-            self.client.create_score(
-                name=score.name,
-                value=score.value,
-                trace_id=self.client.create_trace_id(seed=score.run_id),
-                data_type="NUMERIC",
-                comment=score.comment or None,
-            )
-        except Exception as error:
-            log.warning("langfuse score: %s", type(error).__name__)
-
-    def dataset(self, name: str, items: list[dict[str, Any]]) -> None:
-        """Датасет кейсов в Langfuse: элементы с постоянным id — повторная загрузка обновляет их."""
-        try:
-            self.client.create_dataset(name=name)
-        except Exception as error:  # уже существует или нет доступа — элементы всё равно пробуем
-            log.info("langfuse dataset %s: %s", name, type(error).__name__)
-        for item in items:
-            self.client.create_dataset_item(
-                dataset_name=name,
-                id=item["id"],
-                input=item.get("input"),
-                expected_output=item.get("expected_output"),
-                metadata=item.get("metadata"),
-            )
 
     def flush(self) -> None:
         try:

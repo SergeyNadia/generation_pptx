@@ -8,7 +8,8 @@
 
 В своём проекте вместо них: Repository поверх своей БД (контрактные тесты —
 services/backend/tests/contracts), FileStore поверх своего хранилища, ModelClient —
-HttpModelClient к сервису llm (ключи провайдера остаются в llm) или своя реализация.
+McpModelClient к шлюзу mcp (права, ключи провайдера и Qdrant остаются в mcp и llm)
+или своя реализация.
 """
 
 import sys
@@ -25,7 +26,7 @@ def make_presentation(owner_id: str, request: str) -> bytes:
     settings = Settings(env="dev", jwt_secret=SecretStr("library-mode-" + "x" * 32))
     files = MemoryFileStore()  # ← свой FileStore
     repo = MemoryRepository()  # ← свой Repository
-    models = FakeModelClient(files)  # ← HttpModelClient(llm_url, token) или свой ModelClient
+    models = FakeModelClient(files)  # ← McpModelClient(mcp_url, signer) или свой ModelClient
     container = Container(settings, repo, files, models, checkpointer=InMemorySaver())
 
     submitted = container.jobs.submit(owner_id, request, [])  # Security Gate и роутер

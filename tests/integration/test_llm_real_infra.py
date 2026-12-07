@@ -1,15 +1,12 @@
-"""Этап 3, интеграция: учёт расхода в настоящем Postgres и MCP по настоящему HTTP.
+"""Интеграция: учёт расхода llm в настоящем Postgres; mcp и backend по настоящему HTTP.
 
-mcp поднимается uvicorn-ом в отдельном потоке (S3 и Qdrant — настоящие), llm вызывает его
-своим MCP-клиентом с Bearer-токеном, как в compose.
+mcp стартует своим кодом (S3, Qdrant и кэш Redis — настоящие) в uvicorn; backend — тоже
+в uvicorn и отвечает mcp на запросы прав. backend вызывает mcp McpModelClient-ом с JWT,
+как в compose: backend → mcp → backend /internal/authz/check → S3.
 """
 
-import asyncio
 import contextlib
 import os
-import socket
-import threading
-import time
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
@@ -18,18 +15,23 @@ from typing import Any
 
 import boto3
 import pytest
-import uvicorn
-from app.adapters.memory import eicar_bytes
+import redis
+from app.adapters.mcp_client import McpModelClient
+from app.adapters.memory import FakeModelClient, MemoryFileStore, MemoryRepository, eicar_bytes
+from app.api.deps import Container
+from app.core.ports import ModelServiceError, RunContext
+from app.main import create_app as create_backend
+from app.settings import Settings as BackendSettings
 from llm_service.db.migrate import make_engine, upgrade
 from llm_service.settings import Settings as LlmSettings
-from llm_service.tools import McpToolCaller, ToolError
 from llm_service.usage import UsageEntry, UsageStore
 from mcp_service.server import create_app as create_mcp
 from mcp_service.settings import Settings as McpSettings
+from pptxgen_contracts.testing import private_key, signer, trusted
 from pydantic import SecretStr
+from stack import Uvicorn
 
 pytestmark = pytest.mark.integration
-MCP_TOKEN = "mcp-integration-token"
 CLAMD = os.environ.get("TEST_CLAMD_SOCKET", "/tmp/clamtest/clamd.sock")
 BUCKET = "pptxgen-mcp-it"
 
@@ -65,17 +67,14 @@ def test_usage_store_sums_by_run_and_owner(usage: UsageStore) -> None:
     assert usage.spent("missing", "alice") == Decimal(0)
 
 
-# ---------------------------------------------------------------- MCP по HTTP
+# ---------------------------------------------------------------- mcp и backend по HTTP
 
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+JOB = str(uuid.uuid4())
+OWNER = "alice-it"
 
 
 @pytest.fixture
-def mcp_url(s3: Any, qdrant: Any) -> Iterator[str]:
+def mcp_url(s3: Any, qdrant: Any, redis_url: str) -> Iterator[str]:
     client = boto3.client(
         "s3",
         endpoint_url=s3.endpoint,
@@ -85,12 +84,24 @@ def mcp_url(s3: Any, qdrant: Any) -> Iterator[str]:
     )
     with contextlib.suppress(client.exceptions.BucketAlreadyOwnedByYou):
         client.create_bucket(Bucket=BUCKET)
-    client.put_object(Bucket=BUCKET, Key="uploads/alice/j1/clean.pdf", Body=b"%PDF-1.7 ok")
+    client.put_object(Bucket=BUCKET, Key=f"uploads/{OWNER}/{JOB}/clean.pdf", Body=b"%PDF-1.7 ok")
     client.put_object(
-        Bucket=BUCKET, Key="uploads/alice/j1/virus.pdf", Body=b"%PDF-1.7 " + eicar_bytes()
+        Bucket=BUCKET, Key=f"uploads/{OWNER}/{JOB}/virus.pdf", Body=b"%PDF-1.7 " + eicar_bytes()
     )
+    # backend: отвечает mcp на запросы прав (пользователь есть, задача — ещё загрузка)
+    backend_settings = BackendSettings(
+        env="test", jwt_secret=SecretStr("s" * 40), trusted_service_keys=trusted("mcp")
+    )
+    repo = MemoryRepository()
+    repo.create_user("alice", "hash", OWNER)
+    files = MemoryFileStore()
+    container = Container(backend_settings, repo, files, FakeModelClient(files), autostart=False)
+    backend = Uvicorn(create_backend(backend_settings, run_startup=False, container=container))
     settings = McpSettings(
-        mcp_service_token=SecretStr(MCP_TOKEN),
+        service_jwt_private_key=SecretStr(private_key("mcp")),
+        trusted_service_keys=trusted("backend", "worker"),
+        backend_url=backend.url,
+        redis_url=SecretStr(redis_url),
         mcp_allowed_hosts="127.0.0.1:*",
         s3_endpoint=s3.endpoint,
         s3_access_key=SecretStr(s3.access_key),
@@ -105,37 +116,49 @@ def mcp_url(s3: Any, qdrant: Any) -> Iterator[str]:
         antivirus_mode="clamav" if Path(CLAMD).exists() else "signature",
         clamd_address=CLAMD,
     )
-    port = free_port()
-    server = uvicorn.Server(
-        uvicorn.Config(create_mcp(settings), host="127.0.0.1", port=port, log_level="warning")
+    mcp = Uvicorn(create_mcp(settings))
+    yield mcp.url
+    mcp.stop()
+    backend.stop()
+
+
+def upload_ctx() -> RunContext:
+    """Как в POST /jobs: задачи в базе ещё нет, проверяются файлы этой загрузки."""
+    return RunContext(OWNER, uuid.uuid4(), uuid.UUID(JOB), Decimal("0.20"), step="scan_file")
+
+
+def test_scan_file_over_http_with_rights_from_backend(mcp_url: str, redis_url: str) -> None:
+    models = McpModelClient(mcp_url, signer("backend"), timeout_s=30)
+    clean = models.call_tool(upload_ctx(), "scan_file", {"key": f"uploads/{OWNER}/{JOB}/clean.pdf"})
+    infected = models.call_tool(
+        upload_ctx(), "scan_file", {"key": f"uploads/{OWNER}/{JOB}/virus.pdf"}
     )
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 30
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.1)
-    assert server.started, "mcp не запустился"
-    yield f"http://127.0.0.1:{port}/mcp"
-    server.should_exit = True
-    thread.join(timeout=10)
-
-
-def test_scan_file_over_http(mcp_url: str) -> None:
-    caller = McpToolCaller(mcp_url, MCP_TOKEN, timeout_s=30)
-    clean = asyncio.run(caller.call("scan_file", {"key": "uploads/alice/j1/clean.pdf"}))
-    infected = asyncio.run(caller.call("scan_file", {"key": "uploads/alice/j1/virus.pdf"}))
     assert (clean["verdict"], infected["verdict"]) == ("clean", "infected")
+    cached = redis.Redis.from_url(redis_url).keys("mcp:authz:*")
+    assert cached  # ответ backend о правах закэширован в Redis (замечание п. 5)
 
 
-def test_mcp_rejects_wrong_token(mcp_url: str) -> None:
-    caller = McpToolCaller(mcp_url, "wrong-token", timeout_s=10)
-    with pytest.raises(ToolError):
-        asyncio.run(caller.call("scan_file", {"key": "uploads/alice/j1/clean.pdf"}))
+def test_mcp_rejects_unknown_signer(mcp_url: str) -> None:
+    forged = McpModelClient(mcp_url, signer("mcp"), timeout_s=10)  # mcp не вызывает сам себя
+    with pytest.raises(ModelServiceError):
+        forged.call_tool(upload_ctx(), "scan_file", {"key": f"uploads/{OWNER}/{JOB}/clean.pdf"})
 
 
 def test_mcp_tool_error_for_missing_or_foreign_key(mcp_url: str) -> None:
-    caller = McpToolCaller(mcp_url, MCP_TOKEN, timeout_s=10)
-    with pytest.raises(ToolError):
-        asyncio.run(caller.call("scan_file", {"key": "uploads/alice/j1/missing.pdf"}))
-    with pytest.raises(ToolError):
-        asyncio.run(caller.call("scan_file", {"key": "../../etc/passwd"}))
+    models = McpModelClient(mcp_url, signer("backend"), timeout_s=10)
+    with pytest.raises(ModelServiceError) as missing:
+        models.call_tool(upload_ctx(), "scan_file", {"key": f"uploads/{OWNER}/{JOB}/missing.pdf"})
+    assert missing.value.code == "tool_error"
+    with pytest.raises(ModelServiceError) as foreign:
+        models.call_tool(upload_ctx(), "scan_file", {"key": f"uploads/bob/{JOB}/clean.pdf"})
+    assert foreign.value.code == "forbidden"
+    with pytest.raises(ModelServiceError):
+        models.call_tool(upload_ctx(), "scan_file", {"key": "../../etc/passwd"})
+
+
+def test_unknown_user_is_denied_by_backend(mcp_url: str) -> None:
+    models = McpModelClient(mcp_url, signer("backend"), timeout_s=10)
+    ctx = RunContext("mallory", uuid.uuid4(), uuid.UUID(JOB), Decimal("0.2"), step="scan")
+    with pytest.raises(ModelServiceError) as denied:
+        models.call_tool(ctx, "scan_file", {"key": f"uploads/mallory/{JOB}/clean.pdf"})
+    assert denied.value.code == "forbidden"

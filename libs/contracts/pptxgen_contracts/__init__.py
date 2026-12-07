@@ -1,23 +1,35 @@
 """Общие контракты API pptxgen.
 
 Единственная общая папка вне services/ (раздел 7.1): схемы запросов и ответов,
-которыми обмениваются backend, llm и mcp, чтобы они не расходились.
+которыми обмениваются backend, mcp и llm, чтобы они не расходились, и JWT между сервисами.
 """
 
 from pptxgen_contracts.health import HealthResponse, HealthStatus
 from pptxgen_contracts.service_auth import (
-    SERVICE_TOKEN_HEADER,
-    ServiceTokenMiddleware,
-    bearer_token_matches,
+    ProtectedPath,
+    ServiceAuthError,
+    ServiceClaims,
+    ServiceJwtMiddleware,
+    ServiceTokenSigner,
+    ServiceTokenVerifier,
+    claims_from_scope,
+    generate_keypair,
+    parse_trusted_keys,
 )
 
 __version__ = "0.1.0"
 
 __all__ = [
-    "SERVICE_TOKEN_HEADER",
     "HealthResponse",
     "HealthStatus",
-    "ServiceTokenMiddleware",
+    "ProtectedPath",
+    "ServiceAuthError",
+    "ServiceClaims",
+    "ServiceJwtMiddleware",
+    "ServiceTokenSigner",
+    "ServiceTokenVerifier",
     "__version__",
-    "bearer_token_matches",
+    "claims_from_scope",
+    "generate_keypair",
+    "parse_trusted_keys",
 ]
