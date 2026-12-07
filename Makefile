@@ -1,11 +1,11 @@
 # pptxgen — основные команды. На Windows без make: см. README, раздел «Команды без make».
 SHELL := /bin/bash
 COMPOSE := docker compose
-PY_SRC := libs/contracts/pptxgen_contracts services/backend/app services/llm/llm_service services/mcp/mcp_service scripts/e2e_backend.py
+PY_SRC := libs/contracts/pptxgen_contracts services/backend/app services/llm/llm_service services/mcp/mcp_service scripts/e2e_backend.py scripts/backup.py scripts/load_test.py scripts/set_env.py examples/library_mode.py
 DOCKERFILES := $(wildcard services/*/Dockerfile)
 
 .PHONY: help env sync up down down-v ps logs stack-check persistence-check test test-infra-up test-infra-down test-integration lint fmt typecheck \
-        lint-docker compose-config secrets fe-install fe-check fe-e2e eval-fake eval-stack check
+        lint-docker compose-config secrets fe-install fe-check fe-e2e eval-fake eval-stack backup restore load-test check
 
 help:
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-18s %s\n", $$1, $$2}'
@@ -99,5 +99,14 @@ eval-stack: ## оценка на стенде: кейсы + атаки, graph и
 	docker compose run --rm --no-deps -v ./eval:/srv/eval backend python -m app.eval run --mode stack \
 		--dataset eval/datasets/cases.jsonl --dataset eval/datasets/attacks.jsonl \
 		--out eval/reports/stack --push $(ARGS)
+
+backup: ## резервная копия стенда в backups/<время> (frontend, backend, llm ненадолго останавливаются)
+	python scripts/backup.py backup
+
+restore: ## восстановить стенд: make restore DIR=backups/<время> (данные заменяются)
+	python scripts/backup.py restore $(DIR) --yes
+
+load-test: ## нагрузка на поднятый стенд в режиме fake: make load-test ARGS="--users 10 --jobs 3"
+	uv run python scripts/load_test.py --base-url http://localhost:8000 $(ARGS)
 
 check: lint lint-docker secrets test fe-check ## все проверки этапа

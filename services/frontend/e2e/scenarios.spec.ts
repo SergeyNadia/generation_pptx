@@ -94,3 +94,19 @@ test("пустой запрос и неверный пароль — ошибк�
   await send(page, "");
   await expect(page.locator(".error[role=alert]")).toBeVisible();
 });
+
+test("заголовки безопасности: CSP с nonce, превью грузятся, нарушений CSP нет", async ({ page }) => {
+  const violations: string[] = [];
+  page.on("console", (message) => {
+    if (/Content Security Policy|Refused to/i.test(message.text())) violations.push(message.text());
+  });
+  const response = await page.goto("/login");
+  const headers = response!.headers();
+  expect(headers["content-security-policy"]).toMatch(/script-src 'self' 'nonce-[^']+' 'strict-dynamic'/);
+  expect(headers["x-frame-options"]).toBe("DENY");
+  expect(headers["x-content-type-options"]).toBe("nosniff");
+  await signUp(page);
+  await send(page, "Презентация про кофе на 2 слайда");
+  await expectDeck(page, 2);
+  expect(violations).toEqual([]);
+});

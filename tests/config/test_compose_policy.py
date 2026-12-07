@@ -37,6 +37,7 @@ SECRET_ALLOWED: dict[str, set[str]] = {
     "MCP_SERVICE_TOKEN": {"llm", "mcp"},
     "LLM_SERVICE_TOKEN": {"backend", "llm"},
     "JWT_SECRET": {"backend"},
+    "SERVICE_ACCESS_KEY": {"backend"},
     "S3_ACCESS_KEY": {"backend", "mcp", "seaweedfs"},
     "S3_SECRET_KEY": {"backend", "mcp", "seaweedfs"},
     "APP_DB_PASSWORD": {"backend", "postgres"},

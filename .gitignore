@@ -1,5 +1,6 @@
 # секреты: единственный .env живёт только на машине
 .env
+backups/
 .env.*
 !.env.example
 keys_services.csv
@@ -39,3 +40,6 @@ eval/reports/
 .DS_Store
 Thumbs.db
 .idea/
+
+# кэш и телеметрия DeepEval (создаётся при импорте в текущей папке)
+.deepeval/

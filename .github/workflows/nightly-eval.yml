@@ -1,0 +1,66 @@
+name: nightly-eval
+
+# Оценка качества на настоящих моделях (раздел 10.1): кейсы и атаки, graph и agent, судья,
+# RAGAS и DeepEval; оценки и датасеты — в Langfuse. Нужны секреты репозитория:
+# OPENROUTER_API_KEY, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY. Тратит деньги — по расписанию
+# раз в сутки и вручную; на pull request не запускается. Модели ролей — переменные
+# репозитория (Settings → Variables): ORCHESTRATOR_MODEL, SLIDE_WRITER_MODEL, EMBEDDINGS_MODEL,
+# JUDGE_MODEL (судья — другого семейства, чем orchestrator и slide-writer).
+on:
+  schedule:
+    - cron: "17 19 * * *"  # 03:17 по Иркутску
+  workflow_dispatch:
+    inputs:
+      frameworks:
+        description: "RAGAS и DeepEval (дольше и дороже)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-eval
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: .env для реальных моделей (значения секретов в лог не выводятся)
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          ORCHESTRATOR_MODEL: ${{ vars.ORCHESTRATOR_MODEL }}
+          SLIDE_WRITER_MODEL: ${{ vars.SLIDE_WRITER_MODEL }}
+          EMBEDDINGS_MODEL: ${{ vars.EMBEDDINGS_MODEL }}
+          JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
+        run: |
+          cp .env.example .env
+          python3 scripts/set_env.py .env OPENROUTER_API_KEY LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY \
+            ORCHESTRATOR_MODEL SLIDE_WRITER_MODEL EMBEDDINGS_MODEL JUDGE_MODEL \
+            LLM_PROVIDER_MODE=real EVAL_FRAMEWORKS=true
+      - name: docker compose up
+        run: docker compose up -d --build --wait --wait-timeout 900
+      - name: оценка
+        run: |
+          args=""
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.frameworks }}" = "true" ]; then
+            args="--frameworks"
+          fi
+          make eval-stack ARGS="$args"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: eval-report
+          path: eval/reports/stack
+          if-no-files-found: ignore
+      - name: логи при ошибке
+        if: failure()
+        run: docker compose logs --no-color --tail=200 backend llm
+      - name: остановка
+        if: always()
+        run: docker compose down -v

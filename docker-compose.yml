@@ -48,10 +48,11 @@ services:
     <<: *restart
     build:
       context: ./services/frontend
-    image: pptxgen/frontend:dev
+    image: ${IMAGE_REGISTRY:-pptxgen}/frontend:${IMAGE_TAG:-dev}
     environment:
       # BFF: браузер ходит на свой origin, сервер Next.js — во внутренний адрес backend
       BACKEND_INTERNAL_URL: http://backend:8000
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT}  # origin превью для CSP img-src
       COOKIE_SECURE: ${COOKIE_SECURE}
     ports:
       - "127.0.0.1:3000:3000"
@@ -74,7 +75,7 @@ services:
       dockerfile: services/backend/Dockerfile
       args:
         EVAL_FRAMEWORKS: ${EVAL_FRAMEWORKS:-false}
-    image: pptxgen/backend:dev
+    image: ${IMAGE_REGISTRY:-pptxgen}/backend:${IMAGE_TAG:-dev}
     environment:
       ENV: ${ENV}
       PG_HOST: postgres
@@ -91,6 +92,9 @@ services:
       JWT_SECRET: ${JWT_SECRET}
       JWT_TTL_MIN: ${JWT_TTL_MIN}
       AUTH_REGISTRATION: ${AUTH_REGISTRATION}
+      SERVICE_ACCESS_KEY: ${SERVICE_ACCESS_KEY}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS}
+      LOGIN_WINDOW_S: ${LOGIN_WINDOW_S}
       SIGNED_URL_TTL_S: ${SIGNED_URL_TTL_S}
       CORS_ORIGINS: ${CORS_ORIGINS}
       BUDGET_USD: ${BUDGET_USD}
@@ -127,7 +131,7 @@ services:
     <<: *restart
     build:
       context: ./services/postgres
-    image: pptxgen/postgres:dev
+    image: ${IMAGE_REGISTRY:-pptxgen}/postgres:${IMAGE_TAG:-dev}
     environment:
       POSTGRES_USER: ${POSTGRES_SUPERUSER}
       POSTGRES_PASSWORD: ${POSTGRES_SUPERPASSWORD}
@@ -146,7 +150,7 @@ services:
     build:
       context: .
       dockerfile: services/mcp/Dockerfile
-    image: pptxgen/mcp:dev
+    image: ${IMAGE_REGISTRY:-pptxgen}/mcp:${IMAGE_TAG:-dev}
     environment:
       ENV: ${ENV}
       MCP_SERVICE_TOKEN: ${MCP_SERVICE_TOKEN}
@@ -196,7 +200,7 @@ services:
       args:                    # локальные модели векторов скачиваются при сборке
         COLBERT_MODEL: ${COLBERT_MODEL}
         DENSE_LOCAL_MODEL: ${LLM_PREFETCH_DENSE_MODEL}
-    image: pptxgen/llm:dev
+    image: ${IMAGE_REGISTRY:-pptxgen}/llm:${IMAGE_TAG:-dev}
     environment:
       ENV: ${ENV}
       PG_HOST: postgres
@@ -245,7 +249,7 @@ services:
     <<: *restart
     build:
       context: ./services/qdrant
-    image: pptxgen/qdrant:dev
+    image: ${IMAGE_REGISTRY:-pptxgen}/qdrant:${IMAGE_TAG:-dev}
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
     volumes:
@@ -265,7 +269,7 @@ services:
     <<: *restart
     build:
       context: ./services/seaweedfs
-    image: pptxgen/seaweedfs:dev
+    image: ${IMAGE_REGISTRY:-pptxgen}/seaweedfs:${IMAGE_TAG:-dev}
     environment:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY}

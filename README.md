@@ -16,6 +16,14 @@
 Архитектура и план по этапам — в файле проекта `pptxgen_claude_project_context.md`
 (см. [docs/README.md](docs/README.md)); решения по ходу реализации — в [docs/journal.md](docs/journal.md).
 
+| Документ | О чём |
+|---|---|
+| [docs/deploy.md](docs/deploy.md) | Внедрение: режимы A (приложение), B (REST с ключом сервиса), C (библиотека) |
+| [docs/operations.md](docs/operations.md) | Эксплуатация: состояние, резервные копии, обновление и откат, нагрузка |
+| [docs/security.md](docs/security.md) | Чек-лист OWASP Top 10 for LLM с тестами на каждый риск |
+| [docs/demo.md](docs/demo.md) | Демо-сценарий на 15 минут |
+| [CHANGELOG.md](CHANGELOG.md) | Изменения по версиям |
+
 ## Быстрый старт
 
 Нужны Docker Desktop (Windows/macOS) или Docker Engine с Compose v2 (Linux).
@@ -98,6 +106,19 @@ make eval-stack ARGS=--frameworks
 иначе llm пометит её `fail`, и прогон не стартует. Отчёт: `report.md` (сравнение режимов,
 метрики, кейсы) и `report.json`.
 
+## Эксплуатация (этап 12)
+
+```bash
+make backup                      # резервная копия в backups/<время>
+make restore DIR=backups/<время> # восстановление (данные заменяются)
+make load-test ARGS="--users 10 --jobs 3"   # нагрузка на стенд в режиме fake
+```
+
+Релиз: тег `vX.Y.Z` (версия совпадает с `pyproject.toml`, `package.json` и `CHANGELOG.md`)
+→ задание `release` публикует образы в `ghcr.io/<владелец>/pptxgen/*` и GitHub Release.
+Ночная оценка на настоящих моделях — `.github/workflows/nightly-eval.yml` (нужны секреты
+`OPENROUTER_API_KEY`, `LANGFUSE_*` и переменные моделей ролей).
+
 ## Структура
 
 ```text
@@ -106,9 +127,10 @@ docker-compose.yml   единственный compose (7 сервисов, 6 с�
 pyproject.toml       uv workspace: libs/contracts, services/backend, services/llm, services/mcp
 services/<сервис>/   код, Dockerfile и тесты сервиса
 libs/contracts/      общие Pydantic-контракты API между сервисами
-scripts/             check_stack.py — проверка поднятого стека
+scripts/             check_stack.py, backup.py, load_test.py, e2e_backend.py, set_env.py
+examples/            library_mode.py — режим C (библиотека)
 tests/               политика compose, гигиена репозитория, сквозные тесты
-docs/                журнал решений
+docs/                журнал решений, внедрение, эксплуатация, безопасность, демо
 eval/                датасеты и отчёты оценки (этап 11)
 ```
 

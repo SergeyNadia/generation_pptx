@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     jwt_ttl_min: int = 60
     auth_registration: bool = True
     cors_origins: str = "http://localhost:3000"
+    # режим B (раздел 10.3): сервис рядом с проектом, X-Api-Key + X-Owner-Id; пусто — выключен
+    service_access_key: SecretStr = SecretStr("")
+    # перебор паролей: попыток входа на логин и на адрес за окно, затем 429
+    login_max_attempts: int = 10
+    login_window_s: int = 300
 
     # ── лимиты (ТЗ) ──
     budget_usd: Decimal = Decimal("0.20")
@@ -134,6 +139,9 @@ class Settings(BaseSettings):
         jwt_value = self.jwt_secret.get_secret_value()
         if "JWT_SECRET" not in weak and len(jwt_value) < MIN_JWT_SECRET_LENGTH:
             weak.append("JWT_SECRET")
+        api_key = self.service_access_key.get_secret_value()
+        if api_key and (_is_placeholder(self.service_access_key) or len(api_key) < 32):
+            weak.append("SERVICE_ACCESS_KEY")
         return weak
 
     def check_secrets(self) -> list[str]:

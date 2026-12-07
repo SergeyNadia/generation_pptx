@@ -62,10 +62,24 @@ def register(body: Credentials, container: ContainerDep) -> UserOut:
 
 @router.post("/auth/login", tags=["auth"])
 def login(body: Credentials, container: ContainerDep) -> TokenOut:
+    limiter = container.login_limiter
+    # Лимит — на логин: все запросы браузера идут через BFF frontend с одного адреса,
+    # поэтому лимит по адресу заблокировал бы всех. [Допущение] перебор паролей по многим
+    # логинам сразу (password spraying) этим не закрывается — нужен WAF или reverse proxy.
+    keys = (f"login:{body.login.lower()}",)
+    wait = limiter.retry_after(*keys)
+    if wait:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "слишком много попыток входа, повторите позже",
+            {"Retry-After": str(wait)},
+        )
     user = container.repo.get_user_by_login(body.login)
     valid = verify_password(user.password_hash if user else _DUMMY_HASH, body.password)
     if user is None or not valid or not user.is_active:
+        limiter.hit(*keys)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "неверный логин или пароль")
+    limiter.reset(keys[0])
     settings = container.settings
     token = issue_token(
         user.owner_id, user.login, settings.jwt_secret.get_secret_value(), settings.jwt_ttl_min

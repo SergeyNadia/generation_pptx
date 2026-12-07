@@ -1,0 +1,43 @@
+name: release
+
+# По тегу vX.Y.Z: образы всех семи сервисов в GitHub Container Registry и GitHub Release с
+# заметками из CHANGELOG.md. Установка релиза: IMAGE_REGISTRY и IMAGE_TAG в .env, затем
+# docker compose pull && docker compose up -d (docs/deploy.md).
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      IMAGE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: реестр
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE_REGISTRY=ghcr.io/${owner}/pptxgen" >> "$GITHUB_ENV"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: версия в теге совпадает с пакетами
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "^version = \"${version}\"" pyproject.toml
+          grep -q "\"version\": \"${version}\"" services/frontend/package.json
+          grep -q "^## \[${version}\]" CHANGELOG.md
+      - name: сборка
+        run: cp .env.example .env && docker compose build
+      - name: публикация
+        run: docker compose push
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "pptxgen $GITHUB_REF_NAME" --notes-file notes.md

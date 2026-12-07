@@ -17,6 +17,7 @@ env:
   UV_VERSION: "0.13.13"
   HADOLINT_VERSION: "v2.15.1"
   GITLEAKS_VERSION: "8.30.1"
+  PIP_AUDIT_VERSION: "2.10.1"
 
 jobs:
   lint:
@@ -32,7 +33,7 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
       - name: mypy
-        run: uv run mypy libs/contracts/pptxgen_contracts services/backend/app services/llm/llm_service services/mcp/mcp_service
+        run: make typecheck
       - name: docker compose config
         run: docker compose --env-file .env.example config -q
       - name: hadolint
@@ -105,9 +106,34 @@ jobs:
           name: playwright-traces
           path: services/frontend/test-results
 
+  security:
+    # Аудит зависимостей (раздел 9.1). Сканер образов — в задании stack, где образы собраны.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: pip-audit (uv.lock, Docling, RAGAS/DeepEval)
+        run: |
+          uv export --all-packages --frozen --no-hashes --no-emit-workspace --no-dev > /tmp/req-lock.txt
+          grep -v -E "^(torch|torchvision)==" services/mcp/requirements-docling.txt > /tmp/req-docling.txt
+          for req in /tmp/req-lock.txt /tmp/req-docling.txt services/backend/requirements-eval.txt; do
+            # PYSEC-2026-2447 (diskcache, исправления нет): только в venv оценки, кэш не доступен
+            # извне — принятый риск, см. docs/security.md (LLM03)
+            uvx "pip-audit==${PIP_AUDIT_VERSION}" -r "$req" --no-deps --disable-pip \
+              --progress-spinner off --ignore-vuln PYSEC-2026-2447
+          done
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: npm audit (production-зависимости)
+        working-directory: services/frontend
+        run: npm audit --omit=dev --audit-level=high
+
   stack:
     # Критерий готовности каждого этапа: семь сервисов healthy и сети по матрице 3.5.
-    needs: [lint, unit, integration, frontend]
+    needs: [lint, unit, integration, frontend, security]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -120,6 +146,34 @@ jobs:
         run: python3 scripts/check_stack.py
       - name: данные переживают down/up
         run: python3 scripts/check_stack.py --persistence full
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: нагрузка (режим fake)
+        run: |
+          uv sync --frozen
+          uv run python scripts/load_test.py --base-url http://localhost:8000 --users 5 --jobs 2 \
+            --max-p95-s 3 --out load-report.json
+      - name: резервная копия и восстановление
+        run: |
+          python3 scripts/backup.py backup --out /tmp/backups
+          dir=$(ls -d /tmp/backups/*/ | head -1)
+          python3 scripts/backup.py verify "$dir"
+          python3 scripts/backup.py restore "$dir" --yes
+          python3 scripts/check_stack.py
+      - name: сканер образов (trivy)
+        run: |
+          # [Проверить] версия trivy: официальный скрипт установки, без закрепления версии
+          curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+          for image in $(docker compose config --images); do
+            trivy image --quiet --ignore-unfixed --severity CRITICAL --exit-code 1 "$image"
+          done
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: load-report
+          path: load-report.json
+          if-no-files-found: ignore
       - name: логи при ошибке
         if: failure()
         run: docker compose logs --no-color --tail=300

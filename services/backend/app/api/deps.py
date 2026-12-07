@@ -1,6 +1,9 @@
-"""Зависимости API: контейнер портов и текущий владелец из JWT."""
+"""Зависимости API: контейнер портов и текущий владелец (JWT или ключ сервиса, режим B)."""
 
+import hmac
+import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -26,6 +29,7 @@ from app.core.runner import (
 )
 from app.security.auth import InvalidTokenError, TokenClaims, decode_token
 from app.security.gate import GateLimits
+from app.security.ratelimit import RateLimiter
 from app.settings import Settings
 
 
@@ -42,6 +46,15 @@ class Container:
     autostart: bool = True  # False — задачи остаются queued (тесты API без генерации)
     agent_model: ModelFactory | None = None  # модель Deep Agent; None — orchestrator через llm
     _executor: "JobExecutor | InlineExecutor | None" = field(default=None, init=False, repr=False)
+    _login_limiter: RateLimiter | None = field(default=None, init=False, repr=False)
+
+    @property
+    def login_limiter(self) -> RateLimiter:
+        if self._login_limiter is None:
+            self._login_limiter = RateLimiter(
+                self.settings.login_max_attempts, self.settings.login_window_s
+            )
+        return self._login_limiter
 
     @property
     def jobs(self) -> JobService:
@@ -143,6 +156,7 @@ _bearer = HTTPBearer(auto_error=False)
 
 
 def current_claims(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
     container: Annotated[Container, Depends(get_container)],
 ) -> TokenClaims:
@@ -151,6 +165,9 @@ def current_claims(
         "нужна авторизация",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    api_key = request.headers.get(HEADER_API_KEY)
+    if api_key is not None:
+        return _service_claims(request, api_key, container, unauthorized)
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise unauthorized
     try:
@@ -159,6 +176,41 @@ def current_claims(
         )
     except InvalidTokenError as error:
         raise unauthorized from error
+
+
+HEADER_API_KEY = "x-api-key"
+HEADER_OWNER = "x-owner-id"
+SERVICE_OWNER = re.compile(r"^[A-Za-z0-9_-]{1,56}$")
+
+
+def client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _service_claims(
+    request: Request, api_key: str, container: Container, unauthorized: HTTPException
+) -> TokenClaims:
+    """Режим B: хозяин проекта ходит с ключом сервиса и сам передаёт owner_id своего пользователя.
+
+    owner_id получает префикс `svc-`: пользователи сервиса не пересекаются с теми, кто
+    зарегистрировался через /auth. Неверный ключ считается попыткой входа (лимит по адресу).
+    """
+    expected = container.settings.service_access_key.get_secret_value()
+    limiter, address = container.login_limiter, f"ip:{client_address(request)}"
+    wait = limiter.retry_after(address)
+    if wait:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS, "слишком много попыток", {"Retry-After": str(wait)}
+        )
+    if not expected or not hmac.compare_digest(api_key.encode(), expected.encode()):
+        limiter.hit(address)
+        raise unauthorized
+    owner = request.headers.get(HEADER_OWNER, "")
+    if not SERVICE_OWNER.match(owner):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, f"{HEADER_OWNER}: [A-Za-z0-9_-], до 56 символов"
+        )
+    return TokenClaims(f"svc-{owner}", f"service:{owner}", datetime.now(UTC) + timedelta(minutes=5))
 
 
 ContainerDep = Annotated[Container, Depends(get_container)]

@@ -28,7 +28,7 @@ export default defineConfig({
     {
       command: "npx next start -p 3100 -H 127.0.0.1",
       url: "http://127.0.0.1:3100/api/health",
-      env: { BACKEND_INTERNAL_URL: "http://127.0.0.1:8100" },
+      env: { BACKEND_INTERNAL_URL: "http://127.0.0.1:8100", S3_PUBLIC_ENDPOINT: "http://127.0.0.1:8100" },
       reuseExistingServer: false,
       timeout: 120_000,
     },
