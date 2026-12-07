@@ -95,8 +95,11 @@ jobs:
       # e2e Playwright в режиме fake: scripts/e2e_backend.py (backend с портами в памяти)
       - uses: astral-sh/setup-uv@v7
         with:
-          version: "0.13.13"
-      - run: uv sync --frozen
+          version: ${{ env.UV_VERSION }}
+      # Корневой pyproject виртуальный (package = false): без --package/--all-packages ставится
+      # только dev-группа, и scripts/e2e_backend.py падает на `import uvicorn`. Для e2e нужен
+      # только backend (без fastembed/onnxruntime llm и зависимостей mcp).
+      - run: uv sync --package pptxgen-backend --frozen
         working-directory: .
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test
