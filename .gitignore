@@ -29,7 +29,7 @@ coverage/
 next-env.d.ts
 
 # локальные переопределения compose (необязательные, раздел 7.3)
-docker-compose.override.yml
+compose.override.yaml
 
 # служебное (перенос проекта в папку на Windows)
 .sync/

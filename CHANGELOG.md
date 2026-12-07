@@ -19,6 +19,9 @@
   балансировка по наименее занятому с весами, пауза и переключение при 429/5xx/таймауте.
 - Ретривер Qdrant (индексация, гибридный поиск dense + BM25 + ColBERT) перенесён в mcp;
   llm только считает векторы (`/v1/encode`).
+- Структура репозитория: код сервиса — в своей папке в корне (`frontend/`, `backend/`,
+  `mcp/`, `llm/`, а также `lb/`, `redis/`, `postgres/`, `qdrant/`, `seaweedfs/`), Dockerfile — в
+  `<сервис>/docker/Dockerfile`; `docker-compose.yml` переименован в `compose.yaml`.
 - Файлы и превью отдаёт backend (`/versions/{id}/file`, `/versions/{id}/previews/{n}`,
   ETag); SeaweedFS наружу не публикуется, подписанных ссылок больше нет.
 

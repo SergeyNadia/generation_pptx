@@ -121,7 +121,7 @@ pptxgen его и не пропускает — заголовки фильтр�
 
 | Порт | Встроенные реализации | Ваш вариант |
 |---|---|---|
-| `Repository` | `SqlRepository` (Postgres), `MemoryRepository` | своя БД; корректность — контрактные тесты `services/backend/tests/contracts` |
+| `Repository` | `SqlRepository` (Postgres), `MemoryRepository` | своя БД; корректность — контрактные тесты `backend/tests/contracts` |
 | `FileStore` | `S3FileStore`, `MemoryFileStore` | своё хранилище; ключи строит ядро (`app/core/keys.py`) |
 | `ModelClient` | `McpModelClient` (к шлюзу mcp по JWT), `FakeModelClient` | обычно `McpModelClient`: права проверяет mcp у вашего backend, ключи остаются в llm, бюджет и учёт — там же |
 | `RunContext` | — | создаётся ядром на задачу (owner_id, run_id, бюджет) |

@@ -9,9 +9,9 @@ ROOT = Path(__file__).resolve().parents[2]
 PYPROJECTS = [
     "pyproject.toml",
     "libs/contracts/pyproject.toml",
-    "services/backend/pyproject.toml",
-    "services/llm/pyproject.toml",
-    "services/mcp/pyproject.toml",
+    "backend/pyproject.toml",
+    "llm/pyproject.toml",
+    "mcp/pyproject.toml",
 ]
 
 
@@ -24,8 +24,8 @@ def test_single_version_everywhere() -> None:
     assert re.fullmatch(r"\d+\.\d+\.\d+", expected)
     for path in PYPROJECTS:
         assert tomllib.loads((ROOT / path).read_text())["project"]["version"] == expected, path
-    package = json.loads((ROOT / "services/frontend/package.json").read_text())
-    lock = json.loads((ROOT / "services/frontend/package-lock.json").read_text())
+    package = json.loads((ROOT / "frontend/package.json").read_text())
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
     assert package["version"] == lock["version"] == expected
 
 
@@ -41,7 +41,7 @@ def test_changelog_top_entry_is_current_version() -> None:
 
 def test_lock_files_present_and_frozen() -> None:
     assert (ROOT / "uv.lock").is_file()
-    assert (ROOT / "services/frontend/package-lock.json").is_file()
+    assert (ROOT / "frontend/package-lock.json").is_file()
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "uv sync --all-packages --frozen" in ci
     assert "npm ci" in ci

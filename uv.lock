@@ -1673,7 +1673,7 @@ dev = [
 [[package]]
 name = "pptxgen-backend"
 version = "0.1.0"
-source = { editable = "services/backend" }
+source = { editable = "backend" }
 dependencies = [
     { name = "alembic" },
     { name = "argon2-cffi" },
@@ -1737,7 +1737,7 @@ requires-dist = [
 [[package]]
 name = "pptxgen-llm"
 version = "0.1.0"
-source = { editable = "services/llm" }
+source = { editable = "llm" }
 dependencies = [
     { name = "alembic" },
     { name = "fastapi" },
@@ -1774,7 +1774,7 @@ requires-dist = [
 [[package]]
 name = "pptxgen-mcp"
 version = "0.1.0"
-source = { editable = "services/mcp" }
+source = { editable = "mcp" }
 dependencies = [
     { name = "boto3" },
     { name = "httpx" },

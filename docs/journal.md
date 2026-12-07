@@ -615,3 +615,35 @@ Deep Agent через шлюз `/v1/chat/completions` mcp и общий бюдж
 **Предложения к разделам 2 и 11:** обновить схему сервисов в разделе 2 (12 сервисов,
 цепочка через mcp, JWT); новый вопрос — нужна ли ручная проверка человеком перед
 `promote_prompt` в production (сейчас полностью автоматически по правилу).
+
+## Замечание преподавателя · структура репозитория
+
+**Сделано:** код каждого сервиса — в своей папке в корне (`frontend/`, `backend/`, `mcp/`,
+`llm/`), Dockerfile — в `<сервис>/docker/Dockerfile`, единственный compose — `compose.yaml`
+(было `services/<сервис>/Dockerfile` и `docker-compose.yml`). Файлы перенесены через
+`git mv`, история сохранена.
+
+**Решения:**
+
+| Тема | Решение | Почему |
+|---|---|---|
+| Инфраструктурные сервисы | [Решение] `lb/`, `redis/`, `postgres/`, `qdrant/`, `seaweedfs/` тоже в корне; внутри только `docker/` (Dockerfile и конфиг образа: шаблон nginx, init-скрипты, entrypoint) | Правило «у каждой папки сервиса есть docker/ с Dockerfile» одно для всех сервисов compose |
+| worker | [Решение] своей папки нет: это образ backend с другой командой | Код один и тот же |
+| Общие контракты | [Решение] остаются в `libs/contracts` | Не сервис и без Dockerfile; это «сторонняя» папка в корне |
+| Контекст сборки | [Решение] Python-сервисы — корень репозитория, `dockerfile: <сервис>/docker/Dockerfile` (нужны `uv.lock` и `libs/contracts`); frontend — `frontend/`, `docker/Dockerfile`; инфраструктура — `<сервис>/docker` | Образы те же, меняются только пути |
+| Имена `mcp/` и `redis/` | [Решение] в ruff `known-third-party = ["mcp", "redis"]`; в папках сервисов нет `__init__.py` (тест) | Иначе ruff считал MCP SDK и клиент Redis своим кодом; Python берёт установленные пакеты, потому что папка без `__init__.py` — только кандидат в namespace-пакет |
+| uv.lock | [Решение] изменены только пути трёх пакетов workspace | Зависимости не менялись |
+
+Новый тест `tests/config/test_repo_hygiene.py::test_layout_one_folder_per_service_with_docker_dockerfile`
+проверяет структуру: у каждого сервиса compose Dockerfile лежит в `<папка>/docker/Dockerfile`,
+папки `services/` нет, compose-файл один.
+
+**Проверено запуском:** 742 теста без инфраструктуры, 99 интеграционных (Postgres из
+init-скрипта на новом месте, Qdrant с конфигом из `qdrant/docker/`), ruff, mypy, hadolint
+по 9 Dockerfile, `docker compose config`; frontend: lint, typecheck, 22 Vitest, сборка,
+8 сценариев Playwright (e2e-backend запускается из `frontend/` через `cd ..`).
+
+**[Проверить] на машине с Docker:** `docker compose up -d --build --wait` с новыми путями
+сборки; `make test-infra-up`.
+
+**Предложение к разделу 7.1:** заменить схему `services/<сервис>/` на структуру выше.

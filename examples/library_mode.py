@@ -7,7 +7,7 @@
     uv run --package pptxgen-backend python examples/library_mode.py out.pptx
 
 В своём проекте вместо них: Repository поверх своей БД (контрактные тесты —
-services/backend/tests/contracts), FileStore поверх своего хранилища, ModelClient —
+backend/tests/contracts), FileStore поверх своего хранилища, ModelClient —
 McpModelClient к шлюзу mcp (права, ключи провайдера и Qdrant остаются в mcp и llm)
 или своя реализация.
 """

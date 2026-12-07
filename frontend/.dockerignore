@@ -1,0 +1,10 @@
+node_modules
+.next
+coverage
+*.log
+.env*
+docker
+.dockerignore
+e2e/fixtures
+test-results
+playwright-report

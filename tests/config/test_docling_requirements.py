@@ -5,8 +5,8 @@ import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-REQUIREMENTS = REPO / "services/mcp/requirements-docling.txt"
-DOCKERFILE = REPO / "services/mcp/Dockerfile"
+REQUIREMENTS = REPO / "mcp/requirements-docling.txt"
+DOCKERFILE = REPO / "mcp/docker/Dockerfile"
 
 
 def pinned() -> dict[str, str]:

@@ -7,7 +7,7 @@ from fastembed import LateInteractionTextEmbedding
 from llm_service.settings import Settings
 
 REPO = Path(__file__).resolve().parents[2]
-DOCKERFILE = (REPO / "services/llm/Dockerfile").read_text(encoding="utf-8")
+DOCKERFILE = (REPO / "llm/docker/Dockerfile").read_text(encoding="utf-8")
 
 
 def env_example() -> dict[str, str]:

@@ -12,7 +12,12 @@
 .ruff_cache
 .hypothesis
 .sync
-services/frontend
+frontend
+lb
+redis
+postgres
+qdrant
+seaweedfs
 docs
 eval
 tests

@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent
-INIT_SCRIPT = REPO / "services/postgres/initdb/00-init.sh"
+INIT_SCRIPT = REPO / "postgres/docker/initdb/00-init.sh"
 APP_PW = "app-test-pw'@:/%"  # спецсимволы: проверяем экранирование в скрипте и в адресах
 LLM_PW = 'llm-test-pw"$ ;'
 
@@ -73,7 +73,7 @@ def run_init_script(server: PgServer) -> subprocess.CompletedProcess[str]:
 
 @pytest.fixture(scope="session")
 def pg() -> PgServer:
-    """Чистый сервер: базы и роли пересозданы init-скриптом из services/postgres/initdb."""
+    """Чистый сервер: базы и роли пересозданы init-скриптом из postgres/docker/initdb."""
     dsn = _require("TEST_PG_ADMIN_DSN")["TEST_PG_ADMIN_DSN"]
     if shutil.which("psql") is None:
         pytest.skip("нужен psql в PATH")

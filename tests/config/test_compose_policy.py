@@ -1,6 +1,6 @@
-"""Политика docker-compose.yml: сервисы, секреты, сети, порты, реплики и балансировщики.
+"""Политика compose.yaml: сервисы, секреты, сети, порты, реплики и балансировщики.
 
-Тесты читают docker-compose.yml напрямую (без Docker) и проверяют ограничения раздела 2.4
+Тесты читают compose.yaml напрямую (без Docker) и проверяют ограничения раздела 2.4
 с поправками преподавателя от 07.12.2026: frontend связан только с backend (п. 1); все
 операции с LLM — через mcp (п. 2), mcp спрашивает права у backend (п. 3); межсервисные JWT —
 у каждого сервиса свой закрытый ключ (п. 4); очередь, балансировщики, кэш (п. 5); модели —
@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
-COMPOSE: dict[str, Any] = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+COMPOSE: dict[str, Any] = yaml.safe_load((REPO / "compose.yaml").read_text(encoding="utf-8"))
 SERVICES: dict[str, dict[str, Any]] = COMPOSE["services"]
 NETWORKS: dict[str, dict[str, Any]] = COMPOSE["networks"]
 
@@ -338,7 +338,7 @@ def test_balancers(balancer: str, upstream: str) -> None:
 
 def test_api_lb_hides_internal_api() -> None:
     assert env_mapping(SERVICES["api-lb"])["LB_DENY_PREFIX"] == "/internal/"
-    template = (REPO / "services/lb/default.conf.template").read_text(encoding="utf-8")
+    template = (REPO / "lb/docker/default.conf.template").read_text(encoding="utf-8")
     assert "resolve" in template  # реплики перечитываются из DNS Docker
     assert "least_conn" in template
 
@@ -349,7 +349,7 @@ def test_worker_runs_queue_consumer() -> None:
 
 
 def test_redis_users_per_service() -> None:
-    entry = (REPO / "services/redis/entrypoint.sh").read_text(encoding="utf-8")
+    entry = (REPO / "redis/docker/entrypoint.sh").read_text(encoding="utf-8")
     assert "user default off" in entry
     for user, prefix in (
         ("backend", "~q:*"),

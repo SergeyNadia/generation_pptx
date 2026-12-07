@@ -1,4 +1,4 @@
-"""Скрипт scripts/check_stack.py согласован с docker-compose.yml и работает на пробах."""
+"""Скрипт scripts/check_stack.py согласован с compose.yaml и работает на пробах."""
 
 import importlib.util
 import json
@@ -28,7 +28,7 @@ def load_script() -> ModuleType:
 
 
 check_stack = load_script()
-COMPOSE: dict[str, Any] = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+COMPOSE: dict[str, Any] = yaml.safe_load((REPO / "compose.yaml").read_text(encoding="utf-8"))
 
 
 def networks_of(name: str) -> set[str]:

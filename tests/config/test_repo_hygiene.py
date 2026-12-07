@@ -1,4 +1,4 @@
-"""Этап 0: единый .env, Dockerfile с закреплёнными образами, игнор-файлы."""
+"""Этап 0: единый .env, Dockerfile с закреплёнными образами, игнор-файлы, структура папок."""
 
 import re
 from collections.abc import Iterator
@@ -9,7 +9,9 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)(?:[:?-][^}]*)?\}")
-SERVICE_DIRS = ["frontend", "backend", "postgres", "mcp", "llm", "qdrant", "seaweedfs"]
+SERVICE_DIRS = [
+    "frontend", "backend", "mcp", "llm", "lb", "redis", "postgres", "qdrant", "seaweedfs",
+]  # fmt: skip
 PYTHON_SERVICES = ["backend", "llm", "mcp"]
 
 
@@ -35,8 +37,8 @@ def _strings(node: object) -> Iterator[str]:
 
 
 def compose_refs() -> set[str]:
-    """Переменные ${VAR} из значений docker-compose.yml (комментарии не считаются)."""
-    compose = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+    """Переменные ${VAR} из значений compose.yaml (комментарии не считаются)."""
+    compose = yaml.safe_load((REPO / "compose.yaml").read_text(encoding="utf-8"))
     return {var for text in _strings(compose) for var in VAR_RE.findall(text)}
 
 
@@ -47,7 +49,7 @@ def test_env_example_covers_compose() -> None:
 
 def test_env_example_has_no_unused_keys() -> None:
     unused = env_example_keys() - compose_refs()
-    assert unused == set(), f"не используются в docker-compose.yml: {sorted(unused)}"
+    assert unused == set(), f"не используются в compose.yaml: {sorted(unused)}"
 
 
 def test_env_example_has_no_real_secrets() -> None:
@@ -72,13 +74,13 @@ def test_dotenv_is_ignored() -> None:
 def test_shell_scripts_keep_lf_line_endings() -> None:
     attributes = (REPO / ".gitattributes").read_text(encoding="utf-8")
     assert re.search(r"^\*\.sh\s+text\s+eol=lf", attributes, re.MULTILINE)
-    for script in REPO.glob("services/**/*.sh"):
+    for script in REPO.glob("*/docker/**/*.sh"):
         assert b"\r\n" not in script.read_bytes(), f"CRLF в {script}"
 
 
 @pytest.mark.parametrize("service", SERVICE_DIRS)
 def test_dockerfile_images_are_pinned(service: str) -> None:
-    dockerfile = (REPO / "services" / service / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = (REPO / service / "docker" / "Dockerfile").read_text(encoding="utf-8")
     args = dict(re.findall(r"^ARG\s+(\w+)=(\S+)", dockerfile, re.MULTILINE))
     images = re.findall(r"^FROM\s+(\S+)", dockerfile, re.MULTILINE)
     images += re.findall(r"COPY\s+--from=(\S+/\S+)\s", dockerfile)
@@ -93,7 +95,7 @@ def test_dockerfile_images_are_pinned(service: str) -> None:
 
 @pytest.mark.parametrize("service", PYTHON_SERVICES)
 def test_python_images_run_as_non_root(service: str) -> None:
-    dockerfile = (REPO / "services" / service / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = (REPO / service / "docker" / "Dockerfile").read_text(encoding="utf-8")
     users = re.findall(r"^USER\s+(\S+)", dockerfile, re.MULTILINE)
     assert users, f"{service}: нет USER"
     assert users[-1].split(":")[0] not in ("root", "0")
@@ -104,7 +106,35 @@ def test_workspace_packages_rebuild_on_code_change() -> None:
     так в образ backend однажды не попал новый модуль pptxgen_contracts.parsed."""
     import tomllib
 
-    for path in ("libs/contracts", "services/backend", "services/llm", "services/mcp"):
+    for path in ("libs/contracts", "backend", "llm", "mcp"):
         data = tomllib.loads((REPO / path / "pyproject.toml").read_text(encoding="utf-8"))
         keys = data["tool"]["uv"]["cache-keys"]
         assert {"file": "**/*.py"} in keys, path
+
+
+def test_layout_one_folder_per_service_with_docker_dockerfile() -> None:
+    """Структура преподавателя: код сервиса — в своей папке в корне, Dockerfile — в
+    <сервис>/docker/, compose один — compose.yaml."""
+    compose = yaml.safe_load((REPO / "compose.yaml").read_text(encoding="utf-8"))
+    for name, service in compose["services"].items():
+        build = service["build"]
+        context = (REPO / build["context"]).resolve()
+        dockerfile = (context / build.get("dockerfile", "Dockerfile")).resolve()
+        assert dockerfile.is_file(), f"{name}: нет {dockerfile}"
+        relative = dockerfile.relative_to(REPO)
+        assert relative.parts[1:] == ("docker", "Dockerfile"), f"{name}: {relative}"
+        assert relative.parts[0] in SERVICE_DIRS, f"{name}: {relative}"
+    for folder in SERVICE_DIRS:
+        assert (REPO / folder / "docker" / "Dockerfile").is_file(), folder
+    assert not (REPO / "services").exists()
+    composes = [
+        p.name for p in REPO.iterdir() if "compose" in p.name and p.suffix in (".yml", ".yaml")
+    ]
+    assert composes == ["compose.yaml"], composes
+
+
+def test_service_folders_do_not_shadow_installed_packages() -> None:
+    """Папки mcp/ и redis/ в корне совпадают по имени с пакетами MCP SDK и клиента Redis.
+    Без __init__.py это лишь кандидаты в namespace-пакет, и Python берёт установленный пакет."""
+    for folder in SERVICE_DIRS:
+        assert not (REPO / folder / "__init__.py").exists(), folder

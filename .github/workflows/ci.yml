@@ -40,7 +40,7 @@ jobs:
         run: |
           curl -sSfL -o /usr/local/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64"
           chmod +x /usr/local/bin/hadolint
-          hadolint services/*/Dockerfile
+          hadolint */docker/Dockerfile
       - name: gitleaks
         run: |
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz gitleaks
@@ -57,7 +57,7 @@ jobs:
       - run: uv run pytest
 
   integration:
-    # Настоящие Postgres, Qdrant и SeaweedFS из наших образов (services/*/Dockerfile).
+    # Настоящие Postgres, Qdrant и SeaweedFS из наших образов (*/docker/Dockerfile).
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -79,14 +79,14 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: services/frontend
+        working-directory: frontend
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: services/frontend/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm run lint
       - run: npm run typecheck
@@ -107,7 +107,7 @@ jobs:
         if: failure()
         with:
           name: playwright-traces
-          path: services/frontend/test-results
+          path: frontend/test-results
 
   security:
     # Аудит зависимостей (раздел 9.1). Сканер образов — в задании stack, где образы собраны.
@@ -120,8 +120,8 @@ jobs:
       - name: pip-audit (uv.lock, Docling, RAGAS/DeepEval)
         run: |
           uv export --all-packages --frozen --no-hashes --no-emit-workspace --no-dev > /tmp/req-lock.txt
-          grep -v -E "^(torch|torchvision)==" services/mcp/requirements-docling.txt > /tmp/req-docling.txt
-          for req in /tmp/req-lock.txt /tmp/req-docling.txt services/backend/requirements-eval.txt; do
+          grep -v -E "^(torch|torchvision)==" mcp/requirements-docling.txt > /tmp/req-docling.txt
+          for req in /tmp/req-lock.txt /tmp/req-docling.txt backend/requirements-eval.txt; do
             # PYSEC-2026-2447 (diskcache, исправления нет): только в venv оценки, кэш не доступен
             # извне — принятый риск, см. docs/security.md (LLM03)
             uvx "pip-audit==${PIP_AUDIT_VERSION}" -r "$req" --no-deps --disable-pip \
@@ -131,7 +131,7 @@ jobs:
         with:
           node-version: 22
       - name: npm audit (production-зависимости)
-        working-directory: services/frontend
+        working-directory: frontend
         run: npm audit --omit=dev --audit-level=high
 
   stack:

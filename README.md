@@ -1,7 +1,7 @@
 # pptxgen
 
 Генератор и редактор презентаций. Выход всегда `.pptx` и PNG-превью слайдов.
-Монорепозиторий: двенадцать сервисов, один `docker-compose.yml`, один `.env`, папка на каждый сервис.
+Монорепозиторий: двенадцать сервисов, один `compose.yaml`, один `.env`, папка на каждый сервис.
 
 | Сервис | Что делает | Реплики | Порт |
 |---|---|---|---|
@@ -69,9 +69,9 @@ make env && make up && make stack-check
 | Python-зависимости | `make sync` | `uv sync --all-packages --frozen` |
 | Юнит-тесты и политика compose | `make test` | `uv run pytest` |
 | ruff, mypy, compose config | `make lint` | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy …`, `docker compose --env-file .env.example config -q` |
-| Dockerfile | `make lint-docker` | `hadolint services/*/Dockerfile` |
+| Dockerfile | `make lint-docker` | `hadolint */docker/Dockerfile` |
 | Секреты в рабочей копии | `make secrets` | `gitleaks dir . --config .gitleaks.toml` |
-| Frontend | `make fe-check` | в `services/frontend`: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` |
+| Frontend | `make fe-check` | в `frontend`: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` |
 | Поднятый стек | `make stack-check` | `python scripts/check_stack.py` |
 
 Метки pytest: `integration` (нужны TEST_* адреса Postgres, S3, Qdrant, Redis), `security`,
@@ -80,7 +80,7 @@ make env && make up && make stack-check
 ### Интеграционные тесты
 
 Тесты с меткой `integration` работают с настоящими Postgres, Qdrant, SeaweedFS и Redis, собранными
-из наших `services/*/Dockerfile`. Они пересоздают базы `app`, `checkpoints`, `llm` —
+из наших `*/docker/Dockerfile`. Они пересоздают базы `app`, `checkpoints`, `llm` —
 поэтому поднимаются отдельные тестовые контейнеры, а не рабочий стек:
 
 ```bash
@@ -94,7 +94,7 @@ make test-infra-down
 
 В CI поиск проверяется на детерминированных fake-векторах. Качество настоящих моделей
 на русском — отдельный ручной тест на эталонном наборе
-(`services/mcp/tests/fixtures/golden_search.json`, recall@5 по четырём стратегиям ретривера mcp):
+(`mcp/tests/fixtures/golden_search.json`, recall@5 по четырём стратегиям ретривера mcp):
 
 ```bash
 make test-infra-up && eval "$(python scripts/wait_test_infra.py --export)"
@@ -158,17 +158,30 @@ make load-test ARGS="--users 10 --jobs 3"   # нагрузка на стенд �
 ## Структура
 
 ```text
-docker-compose.yml   единственный compose (12 сервисов, 10 сетей, 4 тома)
-.env.example         шаблон единого .env
-pyproject.toml       uv workspace: libs/contracts, services/backend, services/llm, services/mcp
-services/<сервис>/   код, Dockerfile и тесты сервиса (lb и redis — только образ и конфиг)
-libs/contracts/      общие Pydantic-контракты API между сервисами
-scripts/             gen_service_keys.py, check_stack.py, backup.py, load_test.py, e2e_backend.py, set_env.py
-examples/            library_mode.py — режим C (библиотека)
-tests/               политика compose, гигиена репозитория, сквозные тесты
-docs/                журнал решений, внедрение, эксплуатация, безопасность, демо
-eval/                датасеты и отчёты оценки (этап 11)
+generation_pptx/
+├── docs/                документация: журнал решений, внедрение, эксплуатация, безопасность, демо
+├── frontend/            код фронтенда (Next.js) + docker/Dockerfile
+├── backend/             код бэкенда (FastAPI, worker) + docker/Dockerfile
+├── mcp/                 код MCP-сервиса (шлюз, ретривер, Langfuse) + docker/Dockerfile
+├── llm/                 код LLM-сервиса (модели, пулы деплойментов) + docker/Dockerfile
+├── lb/ redis/ postgres/ qdrant/ seaweedfs/
+│                        инфраструктурные сервисы: только docker/ (Dockerfile и конфиг образа)
+├── libs/contracts/      общие Pydantic-контракты API между сервисами (не сервис)
+├── compose.yaml         единственный compose (12 сервисов, 10 сетей, 4 тома)
+├── .env.example         шаблон единого .env
+├── pyproject.toml       uv workspace: libs/contracts, backend, llm, mcp
+├── scripts/             gen_service_keys.py, check_stack.py, backup.py, load_test.py, …
+├── tests/               политика compose, гигиена репозитория, сквозные тесты сервисов
+├── eval/                датасеты и отчёты оценки
+├── examples/            library_mode.py — режим C (библиотека)
+├── README.md
+└── .gitignore
 ```
+
+Тесты каждого сервиса лежат в его папке (`backend/tests`, `mcp/tests`, `llm/tests`,
+`frontend/tests` и `frontend/e2e`); в корневой `tests/` — только то, что затрагивает несколько
+сервисов. Python-сервисы собираются из корня репозитория
+(`docker build -f backend/docker/Dockerfile .`): им нужны `uv.lock` и `libs/contracts`.
 
 ## Если что-то не поднимается
 
@@ -191,4 +204,4 @@ eval/                датасеты и отчёты оценки (этап 11)
   `COLBERT_DIM` при уже созданной коллекции. Векторы разной размерности несовместимы: удалите
   том `qdrant_data` и переиндексируйте документы.
 - **Shell-скрипты с CRLF:** `.gitattributes` держит LF; если файлы скопированы мимо git,
-  пересохраните `services/**/*.sh` с окончаниями строк LF.
+  пересохраните `*/docker/**/*.sh` с окончаниями строк LF.

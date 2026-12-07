@@ -6,7 +6,7 @@ FakeModelClient (валидный JSON по схемам, фейковые ра�
 Маркеры в тексте запроса для сценариев отказа: «#budget» — исчерпан бюджет на втором
 слайде. Editor-агент сценария 2 добавляет заметки к первому слайду.
 
-    uv run python scripts/e2e_backend.py --port 8000 --fixtures services/frontend/e2e/fixtures
+    uv run python scripts/e2e_backend.py --port 8000 --fixtures frontend/e2e/fixtures
 
 Пишет тестовые файлы (pdf с текстом, pptx, pdf с EICAR) в каталог --fixtures.
 Только для тестов: секреты здесь фиксированные, данные живут до остановки процесса.

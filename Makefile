@@ -1,8 +1,8 @@
 # pptxgen — основные команды. На Windows без make: см. README, раздел «Команды без make».
 SHELL := /bin/bash
 COMPOSE := docker compose
-PY_SRC := libs/contracts/pptxgen_contracts services/backend/app services/llm/llm_service services/mcp/mcp_service scripts/e2e_backend.py scripts/backup.py scripts/load_test.py scripts/set_env.py scripts/gen_service_keys.py examples/library_mode.py
-DOCKERFILES := $(wildcard services/*/Dockerfile)
+PY_SRC := libs/contracts/pptxgen_contracts backend/app llm/llm_service mcp/mcp_service scripts/e2e_backend.py scripts/backup.py scripts/load_test.py scripts/set_env.py scripts/gen_service_keys.py examples/library_mode.py
+DOCKERFILES := $(wildcard */docker/Dockerfile)
 
 .PHONY: help env sync up down down-v ps logs stack-check persistence-check test test-infra-up test-infra-down test-integration lint fmt typecheck \
         lint-docker compose-config secrets fe-install fe-check fe-e2e eval-fake eval-stack prompts-push autofix eval-autofix-fake backup restore load-test check
@@ -44,12 +44,12 @@ test-integration: ## интеграционные тесты (нужны TEST_* 
 	uv run pytest -m integration
 
 test-live-search: ## эталонный набор поиска на настоящих моделях (нужны Qdrant TEST_* и модели; см. README)
-	uv run pytest -m "live and integration" services/mcp/tests/integration/test_live_retriever.py -s
+	uv run pytest -m "live and integration" mcp/tests/integration/test_live_retriever.py -s
 
 test-infra-up: ## тестовые Postgres, Qdrant, SeaweedFS, Redis (порты 55432, 6333, 6334, 18333, 56379)
-	docker build -q -t pptxgen-test/postgres services/postgres
-	docker build -q -t pptxgen-test/qdrant services/qdrant
-	docker build -q -t pptxgen-test/seaweedfs services/seaweedfs
+	docker build -q -t pptxgen-test/postgres postgres/docker
+	docker build -q -t pptxgen-test/qdrant qdrant/docker
+	docker build -q -t pptxgen-test/seaweedfs seaweedfs/docker
 	docker run -d --rm --name pptxgen-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_USER=postgres \
 	  -e POSTGRES_PASSWORD=pgsuper -e APP_DB_PASSWORD=x -e LLM_DB_PASSWORD=y pptxgen-test/postgres
 	docker run -d --rm --name pptxgen-test-qdrant -p 127.0.0.1:6333:6333 -p 127.0.0.1:6334:6334 \
@@ -74,7 +74,7 @@ fmt: ## автоисправление и форматирование
 typecheck:
 	uv run mypy $(PY_SRC)
 
-compose-config: ## проверка синтаксиса и подстановок docker-compose.yml
+compose-config: ## проверка синтаксиса и подстановок compose.yaml
 	$(COMPOSE) --env-file .env.example config -q
 
 lint-docker: ## hadolint по всем Dockerfile
@@ -84,13 +84,13 @@ secrets: ## gitleaks по рабочей копии
 	gitleaks dir . --config .gitleaks.toml --redact --no-banner
 
 fe-install:
-	cd services/frontend && npm ci --no-audit --no-fund
+	cd frontend && npm ci --no-audit --no-fund
 
 fe-check: ## frontend: eslint, tsc, vitest, next build
-	cd services/frontend && npm run lint && npm run typecheck && npm test && npm run build
+	cd frontend && npm run lint && npm run typecheck && npm test && npm run build
 
 fe-e2e: ## frontend: e2e Playwright в режиме fake (нужен next build; PW_CHROME — свой Chrome)
-	cd services/frontend && npx playwright test
+	cd frontend && npx playwright test
 
 eval-fake: ## оценка на мини-датасете в режиме fake (проверка конвейера, без ключей)
 	uv run --package pptxgen-backend python -m app.eval run --mode fake \

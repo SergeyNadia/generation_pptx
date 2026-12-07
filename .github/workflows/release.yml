@@ -28,7 +28,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           grep -q "^version = \"${version}\"" pyproject.toml
-          grep -q "\"version\": \"${version}\"" services/frontend/package.json
+          grep -q "\"version\": \"${version}\"" frontend/package.json
           grep -q "^## \[${version}\]" CHANGELOG.md
       - name: сборка
         run: cp .env.example .env && docker compose build

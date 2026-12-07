@@ -52,7 +52,7 @@ python scripts/check_stack.py        # 7 healthy, сети и секреты п�
 | Пустой запрос | понятная ошибка, без падения |
 | 11 неудачных входов подряд | 429 «слишком много попыток» |
 
-Отказ на EICAR удобнее показать тестом: `uv run pytest services/backend/tests/test_api.py -k infected` (и e2e «отказ Security Gate: EICAR»)
+Отказ на EICAR удобнее показать тестом: `uv run pytest backend/tests/test_api.py -k infected` (и e2e «отказ Security Gate: EICAR»)
 (сигнатура хранится в base64, чтобы антивирус не удалил исходники).
 
 ## 5. Оценка и наблюдаемость (3 мин)
