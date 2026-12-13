@@ -1,12 +1,12 @@
 """Воркер задач (замечание преподавателя, п. 5): `python -m app.worker`.
 
-Тот же образ, что и backend, но без HTTP API: читает очередь Redis Streams и выполняет задачи
-(Core Engine: граф LangGraph или Deep Agent, правка, рендер и проверки). Реплик воркера может
-быть сколько угодно (WORKER_REPLICAS в compose), в каждой — JOB_WORKERS потоков. Все модели,
-инструменты и поиск — через mcp (JWT с iss=worker), чекпоинты — напрямую в Postgres.
+Тот же образ, что и backend, но без HTTP API: читает очередь Redis Streams и передаёт задачи
+в llm (Core Engine, POST /v1/jobs, JWT с iss=worker), а по событиям ответа пишет итог в базу
+app (версии, slide_sources, документы, статус). Реплик воркера может быть сколько угодно
+(WORKER_REPLICAS в compose), в каждой — JOB_WORKERS потоков.
 
 Остановка (SIGTERM от docker compose stop): новые сообщения не берутся, задачи в работе
-доделываются; не успевшие — без ACK, их заберёт другой воркер и продолжит с чекпоинта.
+доделываются; не успевшие — без ACK, их заберёт другой воркер, а llm продолжит граф с чекпоинта.
 """
 
 import logging
@@ -46,9 +46,10 @@ def main() -> int:
         )
 
     consumer = f"{socket.gethostname()}-{os.getpid()}"
+    executor = container.executor(retry_transient=True)  # llm занят — повтор, а не failed
     worker = Worker(
         resources.queue,
-        container.run_job,
+        executor.run,
         fail,
         consumer=consumer,
         concurrency=settings.job_workers,
@@ -61,8 +62,9 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     worker.serve()
-    if resources.pool is not None:
-        resources.pool.close()
+    close = getattr(container.llm, "close", None)
+    if callable(close):
+        close()
     return 0
 
 

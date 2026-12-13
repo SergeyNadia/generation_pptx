@@ -1,9 +1,10 @@
-"""Контракт векторного хранилища: общий для llm (считает векторы) и mcp (пишет в Qdrant).
+"""Контракт векторного хранилища: models считает векторы, llm передаёт их Retriever в mcp,
+mcp пишет точки в Qdrant.
 
 Чанк — одна точка Qdrant с тремя именованными векторами (раздел 3.8).
-Размерности dense и ColBERT задаются в .env и должны совпадать у llm и mcp.
+Размерности dense и ColBERT задаются в .env и должны совпадать у models и mcp.
 
-Передача матриц llm → mcp: ColBERT даёт вектор на каждый токен — 400 токенов × 128 чисел
+Передача матриц models → llm → mcp: ColBERT даёт вектор на каждый токен — 400 токенов × 128 чисел
 в JSON занимают около 0,5 МБ на чанк. Поэтому матрицы идут бинарно: float16, little-endian,
 base64 (≈ 136 КБ на такой чанк).
 """
@@ -18,7 +19,10 @@ DENSE_VECTOR = "dense"  # модель эмбеддингов, косинус
 SPARSE_VECTOR = "sparse"  # BM25 с русским стеммингом, модификатор IDF
 COLBERT_VECTOR = "colbert"  # мультивектор (вектор на токен), MaxSim; только переранжирование
 
-PAYLOAD_FIELDS = ("owner_id", "job_id", "document_id", "chunk_id", "ordinal", "tokens")
+PAYLOAD_FIELDS = (
+    "owner_id", "job_id", "document_id", "chunk_id", "ordinal", "tokens",
+    "text", "source", "headings", "pages", "element_type", "language",
+)  # fmt: skip
 INDEXED_PAYLOAD_FIELDS = ("owner_id", "job_id", "document_id")
 TENANT_FIELD = "owner_id"
 

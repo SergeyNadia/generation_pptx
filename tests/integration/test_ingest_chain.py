@@ -1,8 +1,8 @@
-"""Этап 6, интеграция: документ превращается в чанки в Postgres и точки в Qdrant.
+"""Интеграция: документ превращается в точки Qdrant с текстом в payload (схема 3.2a).
 
-backend (DocumentPipeline, McpModelClient) → mcp (права у backend; настоящий Docling, общее
-с backend хранилище файлов; ретривер) → llm (/v1/tokens, /v1/encode; fake-кодировщики) →
-настоящий Qdrant. Затем сценарий 3 получает контекст для слайда.
+llm (DocumentPipeline, шлюз) → mcp (доступ у backend; настоящий Docling, общее с backend
+хранилище файлов; Retriever) и models (/v1/tokens, /v1/encode; fake-кодировщики) → настоящий
+Qdrant. Затем сценарий 3 получает контекст для слайда (search_chunks).
 Нужны TEST_DOCLING_PYTHON (интерпретатор с Docling), TEST_QDRANT_* и TEST_PG_ADMIN_DSN.
 """
 
@@ -10,22 +10,22 @@ import os
 import uuid
 import warnings
 from collections.abc import Iterator
-from decimal import Decimal
 from typing import Any
 
 import pytest
 from app.adapters.memory import MemoryFileStore
 from app.adapters.sql_repository import SqlRepository
-from app.core.context import ContextBuilder
-from app.core.ingest import DocumentPipeline
-from app.core.ports import NewDocument, RunContext
 from app.db import migrate
 from app.db.engine import make_engine
 from app.settings import Settings as BackendSettings
+from llm_engine.core.context import ContextBuilder
+from llm_engine.core.ingest import DocumentPipeline
+from llm_engine.ports import RunContext
 from mcp_service.parsing import ParseConfig
 from mcp_service.qdrant_store import CollectionSpec, make_client
 from mcp_service.retriever import Retriever
 from mcp_service.server import ServiceState
+from pptxgen_contracts.engine_api import JobDocument
 from pydantic import SecretStr
 from stack import BackendFilesForMcp, build_stack
 
@@ -81,7 +81,6 @@ def chain(pg: Any, qdrant: Any) -> Iterator[dict[str, Any]]:
         )
     )
     migrate.upgrade(engine)
-    repo = SqlRepository(engine)
     files = MemoryFileStore()
     spec = CollectionSpec(f"ingest_{uuid.uuid4().hex[:8]}", DENSE, COLBERT)
     with warnings.catch_warnings():
@@ -100,27 +99,21 @@ def chain(pg: Any, qdrant: Any) -> Iterator[dict[str, Any]]:
         collection=spec.name,
         spec=spec,
     )
-    state.retriever = Retriever(None, client, spec, state.cache)  # type: ignore[arg-type]
+    state.retriever = Retriever(client, spec, state.cache)
     stack = build_stack(
         files=files,
-        repo=repo,
+        repo=SqlRepository(engine),
         mcp_state=state,
-        llm_settings={"dense_dim": DENSE, "colbert_dim": COLBERT},
+        models_settings={"dense_dim": DENSE, "colbert_dim": COLBERT},
     )
-    owner = stack.user(f"alice-{uuid.uuid4().hex[:6]}")
-    job = repo.create_job(owner, "Сделай презентацию по документам")
-    run_id = uuid.uuid4()
-    repo.update_job(owner, job.id, status="running", scenario="from_docs", run_id=run_id)
+    run = stack.run_context(f"alice-{uuid.uuid4().hex[:6]}", "from_docs", step="ingest")
     yield {
-        "repo": repo,
         "files": files,
-        "models": stack.models,
-        "job": job,
-        "owner": owner,
-        "run_id": run_id,
+        "gateway": stack.gateway,
+        "ctx": run,
         "admin": admin,
         "spec": spec,
-        "pipeline": DocumentPipeline(repo, files, stack.models),
+        "pipeline": DocumentPipeline(stack.gateway),
     }
     stack.close()
     admin.delete_collection(spec.name)
@@ -128,33 +121,30 @@ def chain(pg: Any, qdrant: Any) -> Iterator[dict[str, Any]]:
     engine.dispose()
 
 
-def upload(chain: dict[str, Any], name: str, content: str) -> uuid.UUID:
-    job, owner = chain["job"], chain["owner"]
-    key = f"uploads/{owner}/{job.id}/{uuid.uuid4()}.html"
-    data = content.encode()
-    chain["files"].put(key, data, "text/html")
-    doc = chain["repo"].add_document(
-        owner, job.id, NewDocument(name, "text/html", len(data), uuid.uuid4().hex * 2, key, "clean")
-    )
-    return doc.id  # type: ignore[no-any-return]
+def upload(chain: dict[str, Any], name: str, content: str) -> JobDocument:
+    ctx: RunContext = chain["ctx"]
+    document_id = uuid.uuid4()
+    key = f"uploads/{ctx.owner_id}/{ctx.job_id}/{document_id.hex}.html"
+    chain["files"].put(key, content.encode(), "text/html")
+    return JobDocument(id=document_id, filename=name, media_type="text/html", upload_key=key)
 
 
-def ctx(chain: dict[str, Any]) -> RunContext:
-    return RunContext(
-        chain["owner"], chain["run_id"], chain["job"].id, Decimal("0.20"), step="ingest"
-    )
+def payloads(chain: dict[str, Any]) -> list[dict[str, Any]]:
+    points, _ = chain["admin"].scroll(chain["spec"].name, limit=10_000, with_payload=True)
+    return [p.payload for p in points]
 
 
-def qdrant_count(chain: dict[str, Any]) -> int:
-    return int(chain["admin"].count(chain["spec"].name, exact=True).count)
-
-
-def test_documents_to_chunks_points_and_slide_context(chain: dict[str, Any]) -> None:
+def test_documents_to_points_and_slide_context(chain: dict[str, Any]) -> None:
     ru = upload(chain, "Отчёт.html", ru_report())
     en = upload(chain, "Report.html", EN)
-    upload(chain, "Bericht.html", DE)
-    upload(chain, "Отчёт (копия).html", ru_report().replace("<h1>", "<h1>Копия. "))
-    report = chain["pipeline"].run(ctx(chain), chain["job"].id)
+    documents = [
+        ru,
+        en,
+        upload(chain, "Bericht.html", DE),
+        upload(chain, "Отчёт (копия).html", ru_report().replace("<h1>", "<h1>Копия. ")),
+    ]
+    updates: list[Any] = []
+    report = chain["pipeline"].run(chain["ctx"], documents, updates.append)
 
     statuses = {o.filename: (o.status, o.reason) for o in report.outcomes}
     assert statuses == {
@@ -163,20 +153,20 @@ def test_documents_to_chunks_points_and_slide_context(chain: dict[str, Any]) -> 
         "Bericht.html": ("rejected", "language"),
         "Отчёт (копия).html": ("rejected", "duplicate"),
     }
-    chunks = chain["repo"].list_chunks(chain["owner"], chain["job"].id)
-    assert {c.document_id for c in chunks} == {ru, en}
-    assert qdrant_count(chain) == len(chunks)
-    tables = [c for c in chunks if c.element_type == "table"]
+    stored = payloads(chain)
+    assert {p["document_id"] for p in stored} == {str(ru.id), str(en.id)}
+    assert len(stored) == report.chunks
+    tables = [p for p in stored if p["element_type"] == "table"]
     assert len(tables) >= 2  # 120 строк не влезают в 512 токенов и режутся на группы
-    for chunk in tables:
-        assert chunk.text.splitlines()[0] == "| Регион | Выручка, млн руб. | Рост |"
-        assert chunk.heading_path[-1] == "2. Выручка по регионам"
-    assert all(c.token_count <= 512 for c in chunks)
-    by_doc = {d.id: d for d in chain["repo"].list_documents(chain["owner"], chain["job"].id)}
-    assert (by_doc[ru].language, by_doc[en].language) == ("ru", "en")
+    for point in tables:
+        assert point["text"].splitlines()[0] == "| Регион | Выручка, млн руб. | Рост |"
+        assert point["headings"][-1] == "2. Выручка по регионам"
+    assert all(p["tokens"] <= 512 for p in stored)
+    languages = {u.id: u.language for u in updates if u.status == "indexed"}
+    assert (languages[ru.id], languages[en.id]) == ("ru", "en")
 
-    context = ContextBuilder(chain["repo"], chain["models"], budget_tokens=1500).build(
-        ctx(chain), chain["job"].id, "Как изменилась выручка компании?"
+    context = ContextBuilder(chain["gateway"], budget_tokens=1500).build(
+        chain["ctx"], chain["ctx"].job_id, "Как изменилась выручка компании?"
     )
     assert context.chunks
     assert any("Выручка компании выросла" in c.text for c in context.chunks[:3])
@@ -185,10 +175,8 @@ def test_documents_to_chunks_points_and_slide_context(chain: dict[str, Any]) -> 
 
 
 def test_reprocessing_does_not_duplicate(chain: dict[str, Any]) -> None:
-    upload(chain, "Отчёт.html", ru_report())
-    chain["pipeline"].run(ctx(chain), chain["job"].id)
-    first = [c.id for c in chain["repo"].list_chunks(chain["owner"], chain["job"].id)]
-    points = qdrant_count(chain)
-    chain["pipeline"].run(ctx(chain), chain["job"].id)
-    assert [c.id for c in chain["repo"].list_chunks(chain["owner"], chain["job"].id)] == first
-    assert qdrant_count(chain) == points == len(first)
+    document = upload(chain, "Отчёт.html", ru_report())
+    chain["pipeline"].run(chain["ctx"], [document])
+    first = sorted(p["chunk_id"] for p in payloads(chain))
+    chain["pipeline"].run(chain["ctx"], [document])
+    assert sorted(p["chunk_id"] for p in payloads(chain)) == first

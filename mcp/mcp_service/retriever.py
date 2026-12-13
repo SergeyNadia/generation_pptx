@@ -1,14 +1,15 @@
-"""Ретривер Qdrant внутри mcp (замечание преподавателя, п. 8).
+"""Retriever в mcp (карта уровня 1, блок 4; схемы 3.2a и 3.2c).
 
-Индексация: тексты чанков → llm /v1/encode (dense, sparse BM25, ColBERT) → точки Qdrant
-с payload (owner_id из JWT, job_id, document_id); при переиндексации — удаление старых точек
-документов после записи новых (поиск не видит «дыры»).
+Индексация: llm присылает чанки с текстом, метаданными и тремя векторами от models → точки
+Qdrant (owner_id из JWT, job_id, document_id, текст в payload); при переиндексации старые
+точки документов удаляются после записи новых (поиск не видит «дыры»).
 
-Поиск: запрос → векторы запроса нужных видов → Qdrant (dense top-50 и sparse top-50 → RRF →
-ColBERT MaxSim → top-k), фильтр по owner_id и job_id ставит сам ретривер.
+Поиск: llm присылает векторы запроса (dense, sparse, ColBERT) → один запрос Query API:
+dense top-50 и sparse top-50 → RRF → ColBERT MaxSim → top-k. Фильтр по owner_id и job_id
+ставит сам Retriever. Ответ — чанки с текстом и score.
 
-Кэш поиска (п. 5): ключ — владелец, задача, «поколение» индекса задачи, стратегия, top_k и хэш
-запроса. Индексация увеличивает поколение — старые ответы кэша больше не находятся.
+Кэш поиска: ключ — владелец, задача, «поколение» индекса задачи, стратегия, top_k и хэш
+векторов запроса. Индексация увеличивает поколение — старые ответы кэша больше не находятся.
 """
 
 import hashlib
@@ -16,114 +17,99 @@ import json
 from typing import Any
 
 from pptxgen_contracts.cache import AsyncCache, MemoryCache
-from pptxgen_contracts.gateway_api import IndexResult, RetrieveResult
-from pptxgen_contracts.llm_api import IndexChunk, RunInfo, SearchHit, Usage
+from pptxgen_contracts.gateway_api import (
+    IndexPoint,
+    IndexResult,
+    QueryVectors,
+    SearchHit,
+    SearchResult,
+)
 from qdrant_client import AsyncQdrantClient
 
-from mcp_service.llm_client import LlmClient
 from mcp_service.qdrant_store import CollectionSpec
-from mcp_service.qdrant_tools import delete_chunks, index_chunks, search_chunks
+from mcp_service.qdrant_tools import MAX_POINTS, delete_chunks, index_chunks, search_chunks
 
 KINDS_BY_STRATEGY = {
-    "hybrid_colbert": ["dense", "sparse", "colbert"],
-    "hybrid": ["dense", "sparse"],
-    "dense": ["dense"],
-    "sparse": ["sparse"],
+    "hybrid_colbert": ("dense", "sparse", "colbert"),
+    "hybrid": ("dense", "sparse"),
+    "dense": ("dense",),
+    "sparse": ("sparse",),
 }
 
 
 class Retriever:
     def __init__(
         self,
-        llm: LlmClient,
         qdrant: AsyncQdrantClient,
         spec: CollectionSpec,
         cache: AsyncCache | None = None,
         *,
-        batch: int = 32,
         cache_ttl_s: int = 600,
     ) -> None:
-        self.llm = llm
         self.qdrant = qdrant
         self.spec = spec
         self.cache: AsyncCache = cache or MemoryCache("mcp:")
-        self.batch = batch
         self.cache_ttl_s = cache_ttl_s
 
     async def index(
-        self, run: RunInfo, chunks: list[IndexChunk], replace_documents: bool = False
+        self,
+        owner_id: str,
+        points: list[IndexPoint],
+        replace_documents: bool = False,
+        keep_ids: list[str] | None = None,
     ) -> IndexResult:
-        usage = Usage()
+        """replace_documents: после записи удалить точки этих документов, кроме keep_ids
+        (по умолчанию — точки этого вызова). Большой документ llm пишет пачками, а keep_ids со
+        всеми чанками документа передаёт в последней."""
         upserted = 0
-        for start in range(0, len(chunks), self.batch):
-            group = chunks[start : start + self.batch]
-            vectors = await self.llm.encode(
-                run, [c.text for c in group], "document", ["dense", "sparse", "colbert"]
-            )
-            usage = _add(usage, vectors.usage)
-            dense, sparse, colbert = vectors.dense or [], vectors.sparse or [], vectors.colbert
-            points = [
-                {
-                    "chunk_id": item.chunk_id,
-                    "job_id": item.job_id,
-                    "document_id": item.document_id,
-                    "ordinal": item.ordinal,
-                    "tokens": item.tokens,
-                    "dense": dense[i],
-                    "sparse": sparse[i].model_dump(),
-                    "colbert": (colbert or [])[i],
-                }
-                for i, item in enumerate(group)
-            ]
-            result = await index_chunks(self.qdrant, self.spec, run.owner_id, points)
+        for start in range(0, len(points), MAX_POINTS):
+            group = [p.model_dump(mode="json") for p in points[start : start + MAX_POINTS]]
+            result = await index_chunks(self.qdrant, self.spec, owner_id, group)
             upserted += int(result.get("upserted", 0))
-        deleted = 0
         jobs: dict[str, set[str]] = {}
-        for c in chunks:
-            jobs.setdefault(c.job_id, set()).add(c.document_id)
+        for point in points:
+            jobs.setdefault(point.job_id, set()).add(point.document_id)
+        deleted = 0
         if replace_documents:
-            keep = [c.chunk_id for c in chunks]
+            keep = list(keep_ids) if keep_ids is not None else [p.chunk_id for p in points]
             for job_id, documents in sorted(jobs.items()):
                 result = await delete_chunks(
-                    self.qdrant, self.spec, run.owner_id, job_id, sorted(documents), keep
+                    self.qdrant, self.spec, owner_id, job_id, sorted(documents), keep
                 )
                 deleted += int(result.get("deleted", 0))
         for job_id in jobs:  # новые точки — новое поколение: кэш поиска задачи устарел
-            await self.cache.incr(_generation_key(run.owner_id, job_id))
-        return IndexResult(indexed=upserted, deleted=deleted, usage=usage)
+            await self.cache.incr(_generation_key(owner_id, job_id))
+        return IndexResult(indexed=upserted, deleted=deleted)
 
-    async def retrieve(
+    async def search(
         self,
-        run: RunInfo,
-        query: str,
+        owner_id: str,
         job_id: str,
+        vectors: QueryVectors,
         *,
         top_k: int = 20,
         prefetch_k: int = 50,
         strategy: str = "hybrid_colbert",
-    ) -> RetrieveResult:
+    ) -> SearchResult:
         kinds = KINDS_BY_STRATEGY.get(strategy)
         if kinds is None:
             raise ValueError(f"неизвестная стратегия {strategy!r}")
-        generation = await self._generation(run.owner_id, job_id)
-        digest = hashlib.sha256(query.encode()).hexdigest()
-        key = f"ret:{run.owner_id}:{job_id}:{generation}:{strategy}:{top_k}:{prefetch_k}:{digest}"
+        arguments: dict[str, Any] = {
+            kind: value for kind in kinds if (value := getattr(vectors, kind)) is not None
+        }
+        if "sparse" in arguments:
+            arguments["sparse"] = vectors.sparse.model_dump() if vectors.sparse else None
+        generation = await self._generation(owner_id, job_id)
+        digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
+        key = f"ret:{owner_id}:{job_id}:{generation}:{strategy}:{top_k}:{prefetch_k}:{digest}"
         cached = await self.cache.get(key)
         if cached is not None:
             hits = [SearchHit.model_validate(h) for h in json.loads(cached)]
-            return RetrieveResult(results=hits, strategy=strategy, cached=True)
-        vectors = await self.llm.encode(run, [query], "query", kinds)
-        arguments: dict[str, Any] = {}
-        if vectors.dense:
-            arguments["dense"] = vectors.dense[0]
-        if vectors.sparse:
-            arguments["sparse"] = vectors.sparse[0].model_dump()
-        if vectors.colbert:
-            arguments["colbert"] = vectors.colbert[0]
+            return SearchResult(results=hits, strategy=strategy, cached=True)
         found = await search_chunks(
             self.qdrant,
             self.spec,
-            run.owner_id,  # фильтр владельца — из JWT, а не из аргументов
+            owner_id,  # фильтр владельца — из JWT, а не из аргументов
             job_id,
             top_k=top_k,
             prefetch_k=prefetch_k,
@@ -134,7 +120,7 @@ class Retriever:
         await self.cache.set(
             key, json.dumps([h.model_dump() for h in hits]).encode(), self.cache_ttl_s
         )
-        return RetrieveResult(results=hits, strategy=strategy, usage=vectors.usage)
+        return SearchResult(results=hits, strategy=strategy)
 
     async def _generation(self, owner_id: str, job_id: str) -> str:
         raw = await self.cache.get(_generation_key(owner_id, job_id))
@@ -143,11 +129,3 @@ class Retriever:
 
 def _generation_key(owner_id: str, job_id: str) -> str:
     return f"gen:{owner_id}:{job_id}"
-
-
-def _add(a: Usage, b: Usage) -> Usage:
-    return Usage(
-        tokens_in=a.tokens_in + b.tokens_in,
-        tokens_out=a.tokens_out + b.tokens_out,
-        cost_usd=a.cost_usd + b.cost_usd,
-    )

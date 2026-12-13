@@ -1,9 +1,9 @@
 """Сквозной прогон: все три сценария через API отдают .pptx и PNG — через backend.
 
-backend (API, SqlRepository в Postgres, S3FileStore в SeaweedFS, PostgresSaver) →
-McpModelClient → mcp (права у backend; то же S3, настоящие LibreOffice и Docling, ретривер
-Qdrant) → llm (fake-провайдер). Файлы браузер берёт у backend (замечание п. 1): в S3 он
-не ходит. Editor-агент сценария 2 — сценарный ответ (fake-провайдер не знает, что править).
+backend (API, SqlRepository в Postgres, S3FileStore в SeaweedFS) → llm (граф, чекпоинты в базе
+checkpoints) → models (fake-провайдер) и mcp (доступ у backend; то же S3, настоящие LibreOffice
+и Docling, Retriever в Qdrant). Файлы браузер берёт у backend: в S3 он не ходит. Editor-агент
+сценария 2 — сценарный ответ (fake-провайдер не знает, что править).
 """
 
 import io
@@ -16,15 +16,16 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from app.adapters.mcp_client import McpModelClient
 from app.adapters.sql_repository import SqlRepository
-from app.core.checks import check_deck
-from app.core.ports import RunContext
 from app.db import migrate
 from app.db.engine import make_engine
-from app.main import make_checkpointer, make_filestore
+from app.main import make_filestore
 from app.settings import Settings
 from fastapi.testclient import TestClient
+from llm_engine.db import migrate as llm_migrate
+from llm_engine.ports import RunContext
+from llm_engine.settings import Settings as LlmSettings
+from mcp_service.decks.checks import check_deck
 from mcp_service.parsing import ParseConfig
 from mcp_service.qdrant_store import CollectionSpec, make_client
 from mcp_service.retriever import Retriever
@@ -32,8 +33,7 @@ from mcp_service.server import ServiceState
 from mcp_service.storage import S3Storage
 from PIL import Image
 from pptx import Presentation
-from pptxgen_contracts.llm_api import ChatResponse, Usage
-from pptxgen_contracts.testing import signer
+from pptxgen_contracts.models_api import ChatResponse, Usage
 from pydantic import SecretStr
 from stack import build_stack
 
@@ -49,18 +49,6 @@ REPORT = """<!doctype html><html><body><h1>Годовой отчёт 2025</h1>
 продаж в регионах. Чистая прибыль снизилась на 3% из-за расходов на логистику.</p>
 <h2>Персонал</h2><p>Текучесть персонала сократилась с 18% до 11% после внедрения программы
 наставничества, средняя заработная плата выросла на 9%.</p></body></html>"""
-
-
-class ScriptedEditor(McpModelClient):
-    def chat(
-        self, ctx: RunContext, role: str, messages: list[dict[str, Any]], **kw: Any
-    ) -> ChatResponse:
-        if ctx.step == "edit:plan":
-            plan = {"operations": [{"op": "set_notes", "slide": 2, "notes": "Сказать про рост"}]}
-            return ChatResponse(
-                content=json.dumps(plan, ensure_ascii=False), model="s", usage=Usage()
-            )
-        return super().chat(ctx, role, messages, **kw)
 
 
 @pytest.fixture
@@ -81,8 +69,9 @@ def api(pg: Any, s3: Any, qdrant: Any) -> Iterator[tuple[TestClient, dict[str, s
     )
     engine = make_engine(settings)
     migrate.upgrade(engine)
-    migrate.setup_checkpointer(settings.checkpoints_conninfo())
-    checkpointer, pool = make_checkpointer(settings.checkpoints_conninfo())
+    llm = LlmSettings(pg_host=pg.host, pg_port=pg.port, llm_db_password=SecretStr(pg.llm_password))
+    llm_migrate.setup_checkpointer(llm.checkpoints_conninfo())
+    checkpointer, pool = llm_migrate.make_checkpointer(llm.checkpoints_conninfo())
     files = make_filestore(settings)
     files.ensure_bucket()
 
@@ -104,16 +93,26 @@ def api(pg: Any, s3: Any, qdrant: Any) -> Iterator[tuple[TestClient, dict[str, s
         spec=spec,
         tool_timeout_s=180,
     )
-    state.retriever = Retriever(None, client_q, spec, state.cache)  # type: ignore[arg-type]
+    state.retriever = Retriever(client_q, spec, state.cache)
     stack = build_stack(
         files=files,
         repo=SqlRepository(engine),
         mcp_state=state,
         checkpointer=checkpointer,
         autostart=True,
-        llm_settings={"dense_dim": DENSE, "colbert_dim": COLBERT},
+        models_settings={"dense_dim": DENSE, "colbert_dim": COLBERT},
     )
-    stack.container.models = ScriptedEditor(stack.settings.mcp_url, signer("backend"), 180)
+    original = stack.gateway.chat
+
+    def chat(ctx: RunContext, role: str, messages: list[dict[str, Any]], **kw: Any) -> Any:
+        if ctx.step == "edit:plan":
+            plan = {"operations": [{"op": "set_notes", "slide": 2, "notes": "Сказать про рост"}]}
+            return ChatResponse(
+                content=json.dumps(plan, ensure_ascii=False), model="s", usage=Usage()
+            )
+        return original(ctx, role, messages, **kw)
+
+    stack.gateway.chat = chat  # type: ignore[method-assign]
     headers = stack.login()
     yield stack.backend, headers
     stack.close()

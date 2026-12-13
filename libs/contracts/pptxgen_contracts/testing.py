@@ -8,7 +8,7 @@ from typing import Any
 
 from pptxgen_contracts.service_auth import ServiceTokenSigner, generate_keypair
 
-SERVICES = ("backend", "worker", "mcp")
+SERVICES = ("backend", "worker", "llm", "mcp")
 
 
 @cache

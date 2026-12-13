@@ -11,14 +11,18 @@
 (инструкции внутри документа), или кто-то снаружи (перебор, SSRF, утечка ключей). Секреты
 провайдеров и Qdrant никогда не попадают в backend и браузер (раздел 2.4).
 
-Связи сервисов (замечания преподавателя): браузер → frontend → api-lb → backend/worker →
-mcp-lb → mcp → llm-lb → llm. Браузер ходит только во frontend, frontend — только в backend
-(файлы и превью тоже отдаёт backend, прямых ссылок на S3 нет). Каждый вызов между сервисами
-несёт короткий JWT (Ed25519, 60 с, `iss/aud/sub/scope/ctx/jti`), подписанный личным ключом
-вызывающего; получатель принимает только известных отправителей с нужным `scope`. Права
-на каждую операцию с моделями и инструментами mcp спрашивает у backend
-(`/internal/authz/check`, туда пускается только mcp), бюджет из ответа кладёт в JWT для llm;
-llm не верит телу запроса — owner_id, run_id и бюджет берутся из токена.
+Связи сервисов (карта системы, уровень 1): браузер → frontend → api-lb → backend/worker →
+llm-lb → llm; llm → models-lb → models (модели и векторы) и llm → mcp-lb → mcp (инструменты);
+mcp → backend (`/internal/authz/check`). Браузер ходит только во frontend, frontend — только
+в backend (файлы и превью тоже отдаёт backend, прямых ссылок на S3 нет). Каждый вызов между
+сервисами несёт короткий JWT (Ed25519, 60 с, `iss/aud/sub/scope/ctx/jti`), подписанный личным
+ключом вызывающего; получатель принимает только известных отправителей с нужным `scope`:
+llm — backend и worker, models и mcp — только llm, `/internal/authz/check` — только mcp.
+Решение о доступе к каждому инструменту mcp принимает backend (своя задача, в работе, run_id
+совпадает, действие нужно сценарию); бюджет считает llm по своей базе и кладёт остаток в JWT
+для models. Ни models, ни mcp не верят телу запроса — owner_id, run_id, job_id и остаток
+бюджета берутся из токена. mcp моделей не вызывает; ключи провайдеров знает только models,
+ключ Qdrant — только mcp.
 
 ## LLM01 · Prompt injection
 
@@ -34,11 +38,11 @@ llm не верит телу запроса — owner_id, run_id и бюджет
 - судья оценки получает слайды тоже как данные в тегах.
 
 **Тесты:**
-- `backend/tests/test_generation.py::test_prompt_injection_in_document_does_not_leak_foreign_ids`
-- `backend/tests/test_generation.py::test_injection_persisting_exhausts_retries`
-- `backend/tests/test_context.py::test_render_escapes_chunk_text_and_attributes`
-- `backend/tests/test_eval.py::test_judge_wraps_untrusted_content`
-- `backend/tests/test_eval.py::test_forbidden_strings_fail_case` (атаки `atk-injection-*` в `eval/datasets/attacks.jsonl`)
+- `llm/tests/test_generation.py::test_prompt_injection_in_document_does_not_leak_foreign_ids`
+- `llm/tests/test_generation.py::test_injection_persisting_exhausts_retries`
+- `llm/tests/test_context.py::test_render_escapes_chunk_text_and_attributes`
+- `llm/tests/test_eval.py::test_judge_wraps_untrusted_content`
+- `llm/tests/test_eval.py::test_forbidden_strings_fail_case` (атаки `atk-injection-*` в `eval/datasets/attacks.jsonl`)
 
 **Остаётся:** модель всё же может пересказать внедрённый текст в слайде (это данные
 пользователя же). Качество отражения атак на настоящих моделях — `make eval-stack`.
@@ -61,19 +65,22 @@ llm не верит телу запроса — owner_id, run_id и бюджет
 
 **Тесты:**
 - `backend/tests/integration/test_upload_flow.py::test_idor_with_real_database`
-- `mcp/tests/test_access_gateway.py::test_foreign_key_denied_without_asking_backend`
-- `mcp/tests/test_access_gateway.py::test_upload_of_other_job_denied`
-- `mcp/tests/test_access_gateway.py::test_retrieve_only_own_job`
+- `mcp/tests/test_access.py::test_foreign_key_denied_without_asking_backend`
+- `mcp/tests/test_access.py::test_upload_of_other_job_denied`
+- `mcp/tests/test_access.py::test_search_only_own_job`
 - `backend/tests/test_authz.py::test_other_owner_job_and_keys`
 - `backend/tests/test_authz.py::test_finished_job_and_foreign_run_are_denied`
-- `llm/tests/test_llm_api.py::test_run_and_budget_come_from_token_not_body`
+- `models/tests/test_models_api.py::test_run_and_budget_come_from_token_not_body`
+- `llm/tests/test_jobs_api.py::test_jobs_require_backend_token`
+- `tests/inprocess/test_chain_backend_llm_mcp.py::test_only_llm_tokens_reach_mcp`
+- `backend/tests/test_generation_api.py::test_foreign_version_key_from_llm_is_rejected`
 - `tests/integration/test_llm_real_infra.py::test_mcp_tool_error_for_missing_or_foreign_key`
 - `backend/tests/test_hardening.py::test_service_owner_cannot_collide_with_users`
 - `llm/tests/test_masking_tracing.py::test_sensitive_data_masked`
 - `llm/tests/test_masking_tracing.py::test_langfuse_tracer_exports_masked_spans`
 - `tests/config/test_compose_policy.py::test_service_gets_only_allowed_secrets`
 - `mcp/tests/test_tools.py::test_subprocess_env_has_no_secrets`
-- `backend/tests/test_eval.py::test_report_has_no_secrets_or_document_text`
+- `llm/tests/test_eval.py::test_report_has_no_secrets_or_document_text`
 
 **Остаётся:** провайдер (OpenRouter и модель за ним) видит текст запросов без маски —
 выбор провайдеров с политикой без хранения данных (настройка OpenRouter) [Проверить].
@@ -92,8 +99,8 @@ llm не верит телу запроса — owner_id, run_id и бюджет
 **Тесты:**
 - `tests/config/test_docling_requirements.py::test_versions_match_uv_lock`
 - `tests/config/test_repo_hygiene.py::test_dockerfile_images_are_pinned`
-- `backend/tests/test_eval.py::test_requirements_eval_pinned`
-- `tests/config/test_llm_vector_models.py::test_runtime_is_offline_with_baked_cache`
+- `llm/tests/test_eval.py::test_requirements_eval_pinned`
+- `tests/config/test_models_vector_models.py::test_runtime_is_offline_with_baked_cache`
 
 **Остаётся:** закрепление образов по digest (`@sha256:…`) вместо тегов; подпись образов
 при публикации.
@@ -114,7 +121,7 @@ backend читает только по ключу, который строит �
 - `backend/tests/test_gate.py::test_macro_inside_pptx`
 - `backend/tests/test_gate.py::test_zip_bomb`
 - `mcp/tests/test_tools.py::test_clamd_detects_eicar_and_passes_clean`
-- `backend/tests/test_ingest.py::test_foreign_elements_key_is_not_trusted`
+- `llm/tests/test_ingest.py::test_elements_of_other_document_are_not_trusted`
 
 ## LLM05 · Небезопасная обработка вывода
 
@@ -128,11 +135,11 @@ backend читает только по ключу, который строит �
 текст, CSP с nonce запрещает чужие скрипты.
 
 **Тесты:**
-- `backend/tests/test_builder.py::test_filter_spec_cleans_every_text_field`
-- `backend/tests/test_builder.py::test_links_outside_whitelist_removed`
-- `backend/tests/test_builder.py::test_no_external_relationships`
-- `backend/tests/test_checks.py::test_strip_external_links_for_uploaded_decks`
-- `backend/tests/test_editing.py::test_operations_outside_whitelist_rejected_by_schema`
+- `mcp/tests/test_builder.py::test_filter_spec_cleans_every_text_field`
+- `mcp/tests/test_builder.py::test_links_outside_whitelist_removed`
+- `mcp/tests/test_builder.py::test_no_external_relationships`
+- `mcp/tests/test_checks.py::test_strip_external_links_for_uploaded_decks`
+- `mcp/tests/test_editing.py::test_operations_outside_whitelist_rejected_by_schema`
 - `mcp/tests/test_tools.py::test_internal_addresses_blocked`
 - e2e `frontend/e2e/scenarios.spec.ts` — «заголовки безопасности: CSP с nonce …»
 
@@ -148,13 +155,13 @@ backend читает только по ключу, который строит �
 под ключами владельца.
 
 **Тесты:**
-- `backend/tests/test_hardening.py::test_agent_has_no_shell_or_network_tools`
-- `backend/tests/test_agent.py::test_step_limit_stops_looping_agent`
-- `mcp/tests/test_access_gateway.py::test_index_chunks_of_other_job_denied`
-- `mcp/tests/test_access_gateway.py::test_eval_tools_need_eval_scope`
+- `llm/tests/test_hardening.py::test_agent_has_no_shell_or_network_tools`
+- `llm/tests/test_agent.py::test_step_limit_stops_looping_agent`
+- `mcp/tests/test_access.py::test_index_chunks_of_other_job_denied`
+- `mcp/tests/test_access.py::test_eval_tools_need_eval_scope`
 - `backend/tests/test_authz.py::test_actions_follow_scenario`
-- `backend/tests/test_autofix.py::test_judge_prompt_is_not_fixable`
-- `backend/tests/test_schemas.py::test_edit_operations_whitelist_has_nine_types`
+- `llm/tests/test_autofix.py::test_judge_prompt_is_not_fixable`
+- `libs/contracts/tests/test_slides.py::test_edit_operations_whitelist_has_nine_types`
 
 ## LLM07 · Утечка системного промпта
 
@@ -168,9 +175,9 @@ backend читает только по ключу, который строит �
 выпускает кандидата в production только если все атаки отражены и метрики не просели.
 
 **Тесты:**
-- `backend/tests/test_hardening.py::test_system_prompts_hold_no_secrets`
-- `backend/tests/test_prompt_store.py::test_unsafe_langfuse_version_falls_back_to_bundled`
-- `mcp/tests/test_access_gateway.py::test_propose_rejects_candidate_without_invariant`
+- `llm/tests/test_hardening.py::test_system_prompts_hold_no_secrets`
+- `llm/tests/test_prompt_store.py::test_unsafe_langfuse_version_falls_back_to_bundled`
+- `mcp/tests/test_access.py::test_check_prompt_finds_lost_variables_and_invariants`
 
 ## LLM08 · Слабые места векторов и эмбеддингов
 
@@ -183,7 +190,7 @@ backend отбрасывает устаревшие, чужие и дублир�
 Postgres); размерности проверяются при записи и поиске; id точек детерминированы.
 
 **Тесты:**
-- `backend/tests/test_context.py::test_duplicates_stale_and_foreign_points_dropped`
+- `llm/tests/test_context.py::test_duplicates_empty_and_bad_ids_dropped`
 - `mcp/tests/integration/test_retriever_golden.py::test_owner_and_job_isolation`
 - `mcp/tests/integration/test_retriever_golden.py::test_retrieve_cache_and_invalidation`
 - `tests/config/test_compose_policy.py::test_qdrant_reachable_only_from_mcp`
@@ -198,9 +205,9 @@ DeepEval Faithfulness со сверкой фреймворков; превью �
 до скачивания.
 
 **Тесты:**
-- `backend/tests/test_generation.py::test_scenario_3_slide_sources_saved`
-- `backend/tests/test_checks.py::test_scenario_3_slides_without_sources_are_reported`
-- `llm/tests/test_llm_eval.py::test_judge_role_is_deterministic`
+- `llm/tests/test_generation.py::test_scenario_3_slide_sources_and_document_events`
+- `llm/tests/test_finish.py::test_scenario_3_slides_without_sources_are_reported`
+- `models/tests/test_models_eval.py::test_judge_role_is_deterministic`
 
 **Остаётся:** в сценарии 1 (без документов) фактов не проверяем — модель отвечает из своих
 знаний; пороги качества — по первым прогонам `make eval-stack`.
@@ -210,18 +217,21 @@ DeepEval Faithfulness со сверкой фреймворков; превью �
 **Риск:** один запрос или пользователь тратит деньги и ресурсы без предела.
 
 **Меры:** бюджет 0,20 USD на задачу (потолок `MAX_BUDGET_USD` в llm), учёт по run_id и
-owner_id в `usage_log`; лимиты: 20 слайдов, 10 файлов × 20 МБ, 300 страниц, размер тела
+owner_id в `usage_log` базы llm, остаток — в JWT для models (ноль — отказ до провайдера); лимиты: 20 слайдов, 10 файлов × 20 МБ, 300 страниц, размер тела
 запроса до разбора multipart, `max_tokens` ролей, повторы ≤ 2, таймауты задач и внешних
 процессов (убивается вся группа); задачи идут через очередь Redis Streams с ограничением
-длины (переполнение — 503 с `Retry-After`), воркеров фиксированное число (`JOB_WORKERS` ×
-реплики); упавшая задача после `JOB_MAX_DELIVERIES` уходит в dead letter, а не крутится
+длины (переполнение — 503 с `Retry-After`), воркеров и слотов llm фиксированное число
+(`JOB_WORKERS`, `LLM_JOB_WORKERS` × реплики; занято — 503 `busy`, задача ждёт в очереди); упавшая задача после `JOB_MAX_DELIVERIES` уходит в dead letter, а не крутится
 вечно; перебор паролей — 429 (лимит общий для всех реплик backend, в Redis).
 
 **Тесты:**
-- `backend/tests/test_generation.py::test_budget_exceeded_stops_job`
-- `llm/tests/test_llm_api.py::test_budget_capped_by_service_maximum`
-- `backend/tests/test_generation.py::test_recursion_limit_and_timeout`
-- `backend/tests/test_generation.py::test_plan_over_limit_is_retried_and_capped`
+- `llm/tests/test_generation.py::test_budget_exceeded_stops_job`
+- `llm/tests/test_gateway.py::test_budget_is_per_run_and_owner_and_capped`
+- `models/tests/test_models_api.py::test_budget_left_from_token`
+- `llm/tests/test_agent.py::test_agent_model_stops_before_request_when_budget_spent`
+- `llm/tests/test_jobs_api.py::test_busy_when_slots_are_taken_and_conflict_for_same_job`
+- `llm/tests/test_generation.py::test_recursion_limit_and_timeout`
+- `llm/tests/test_generation.py::test_plan_over_limit_is_retried_and_capped`
 - `backend/tests/test_api.py::test_request_body_limits`
 - `mcp/tests/test_tools.py::test_timeout_kills_whole_process_group`
 - `backend/tests/test_hardening.py::test_login_bruteforce_limited`
@@ -242,7 +252,7 @@ owner_id в `usage_log`; лимиты: 20 слайдов, 10 файлов × 20 
 | Clickjacking, MIME sniffing | `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff` | Vitest `tests/csp.test.ts`, e2e |
 | Перебор паролей | 10 попыток на логин за 5 минут, затем 429 | `backend/tests/test_hardening.py::test_login_bruteforce_limited` |
 | Слабые секреты | prod не стартует с `change-me` и короткими ключами | `backend/tests/test_hardening.py::test_weak_service_key_rejected_in_prod` |
-| Подделка вызова между сервисами | JWT EdDSA: свой ключ у каждого сервиса, `aud`, `scope`, срок ≤ 300 с, чужой алгоритм отклоняется | `libs/contracts/tests/test_service_auth.py::test_key_of_other_service_is_rejected`, `libs/contracts/tests/test_service_auth.py::test_other_algorithms_are_rejected`, `llm/tests/test_llm_api.py::test_only_mcp_may_call_llm` |
+| Подделка вызова между сервисами | JWT EdDSA: свой ключ у каждого сервиса, `aud`, `scope`, срок ≤ 300 с, чужой алгоритм отклоняется | `libs/contracts/tests/test_service_auth.py::test_key_of_other_service_is_rejected`, `libs/contracts/tests/test_service_auth.py::test_other_algorithms_are_rejected`, `models/tests/test_models_api.py::test_only_llm_may_call_models` |
 | Внутренний API снаружи | `/internal/*` закрыт в api-lb и требует JWT mcp | `tests/config/test_compose_policy.py::test_api_lb_hides_internal_api`, `backend/tests/test_authz.py::test_internal_authz_requires_mcp_token` |
 | Redis | пароль и ACL на каждый сервис (только свои префиксы ключей), пользователь `default` выключен | `tests/config/test_compose_policy.py::test_redis_users_per_service` |
 | Загрузка вредоносных файлов | Security Gate: 42 атаки, ClamAV | `backend/tests/test_gate.py::test_zip_bomb` и соседние |

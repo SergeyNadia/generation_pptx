@@ -1,54 +1,58 @@
-"""Контракты шлюза mcp (замечания преподавателя, п. 2, 3, 7, 8).
+"""Контракты mcp: инструменты, Retriever и проверка доступа (карта уровня 1, блок 4; схема 3.4).
 
-backend и worker → mcp: все операции с моделями, инструменты, ретривер Qdrant, промпты,
-датасеты и метрики Langfuse — инструменты MCP (Streamable HTTP, путь /mcp) и OpenAI-совместимый
-вход /v1/chat/completions для Deep Agent, RAGAS и DeepEval.
+llm → mcp: все операции с файлами, поиском и инструментами — инструменты MCP (Streamable HTTP,
+путь /mcp). mcp принимает только токены llm: aud=mcp, sub=owner_id, scope «tools» (у прогона
+оценки ещё «eval»), ctx = RunInfo (owner_id, run_id, job_id, шаг).
 
-mcp → backend: перед операцией mcp спрашивает у backend, можно ли её выполнить
-(POST /internal/authz/check). Ответ кэшируется в mcp на ttl_s.
+mcp → backend: mcp не решает сам, разрешено ли действие. На каждую операцию он спрашивает
+backend (POST /internal/authz/check, JWT mcp, scope «authz»): владелец активен, задача
+queued или running с тем же run_id, действие разрешено сценарием, ключи файлов свои.
+Решение кэшируется: allow — на ttl_s, deny — на несколько секунд; backend недоступен — отказ.
 
-Кто есть кто — в JWT (pptxgen_contracts.service_auth):
-- backend/worker → mcp: aud=mcp, sub=owner_id, scope «tools» (и «eval» у CLI оценки),
-  ctx = {run_id, job_id, step};
-- mcp → backend: aud=backend, sub=mcp, scope «authz»;
-- mcp → llm: aud=llm, sub=owner_id, scope «llm», ctx = RunInfo (с бюджетом из ответа backend).
+mcp не вызывает модели: векторы чанков и запросов считает models по запросу llm, а Retriever
+только пишет точки в Qdrant и ищет по ним.
 """
 
 import re
-from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from pptxgen_contracts.llm_api import SearchHit, Usage
+from pptxgen_contracts.models_api import SparseVector
 
-# Права (scope) в токенах сервисов.
-SCOPE_TOOLS = "tools"  # backend/worker → mcp: инструменты задачи
-SCOPE_EVAL = "eval"  # CLI оценки: роль judge, датасеты, оценки, автоисправление промптов
+SCOPE_TOOLS = "tools"  # llm → mcp: инструменты задачи
+SCOPE_EVAL = "eval"  # прогон оценки в llm: инструменты без задачи пользователя
 SCOPE_AUTHZ = "authz"  # mcp → backend: запрос прав
-SCOPE_LLM = "llm"  # mcp → llm
+SCOPE_MODELS = "models"  # llm → models
 
-# Действия, о которых mcp спрашивает backend. Роль чата — после двоеточия.
-ACTION_CHAT = "llm.chat:{role}"
-ACTION_TOKENS = "llm.tokens"
-ACTION_EMBED = "llm.embed"
-ACTION_INDEX = "rag.index"
-ACTION_RETRIEVE = "rag.retrieve"
-ACTION_USAGE = "llm.usage"
-ACTION_PROMPT_READ = "prompt.read"
-ACTION_EVAL = "eval.write"
+# Инструмент → действие, о котором mcp спрашивает backend.
 TOOL_ACTIONS = {
     "scan_file": "tool.scan_file",
     "parse_document": "tool.parse_document",
     "render_preview": "tool.render_preview",
+    "check_pptx": "tool.check_pptx",
+    "build_pptx": "tool.build_pptx",
+    "inspect_pptx": "tool.inspect_pptx",
+    "edit_pptx": "tool.edit_pptx",
     "find_image": "tool.find_image",
+    "index_chunks": "rag.index",
+    "search_chunks": "rag.search",
+    "check_prompt": "eval.check_prompt",
+    "put_eval_file": "eval.put_file",
 }
+ACTION_INDEX = TOOL_ACTIONS["index_chunks"]
+ACTION_SEARCH = TOOL_ACTIONS["search_chunks"]
+ACTION_CHECK_PROMPT = TOOL_ACTIONS["check_prompt"]
 
-# Разделы хранилища, ключи которых инструмент может получить на вход.
-KEY_SECTIONS = {
+# Разделы хранилища, ключи которых инструмент может получить на вход (чтение или запись).
+KEY_SECTIONS: dict[str, tuple[str, ...]] = {
     "scan_file": ("uploads",),
     "parse_document": ("uploads",),
     "render_preview": ("versions",),
+    "check_pptx": ("versions", "previews"),
+    "build_pptx": ("versions", "images"),
+    "inspect_pptx": ("uploads", "versions"),
+    "edit_pptx": ("versions", "images"),
 }
 
 
@@ -60,69 +64,75 @@ class AuthzRequest(BaseModel):
     run_id: str | None = Field(default=None, max_length=64)
     job_id: str | None = Field(default=None, max_length=64)
     keys: list[str] = Field(default_factory=list, max_length=50)
-    eval: bool = False  # у вызывающего было право eval (CLI оценки)
+    eval: bool = False  # у вызывающего было право eval (прогон оценки)
 
 
 class AuthzDecision(BaseModel):
     allow: bool
     reason: str = ""
-    budget_usd: Decimal = Decimal(0)
     ttl_s: int = Field(default=30, ge=0, le=600)
 
 
-class PromptOut(BaseModel):
-    """Промпт из Langfuse (метка production или указанная) или признак «нет такого»."""
-
-    found: bool
-    name: str
-    text: str = ""
-    version: int | None = None
-    label: str = ""
-    config: dict[str, Any] = Field(default_factory=dict)
-
-
-class EmbedResult(BaseModel):
-    vectors: list[list[float]]
-    model: str
-    usage: Usage = Field(default_factory=Usage)
-
-
-class IndexResult(BaseModel):
-    indexed: int
-    deleted: int = 0
-    usage: Usage = Field(default_factory=Usage)
-
-
-class RetrieveResult(BaseModel):
-    results: list[SearchHit]
-    strategy: str
-    cached: bool = False
-    usage: Usage = Field(default_factory=Usage)
+# ---------------------------------------------------------------- Retriever
 
 
 Strategy = Literal["hybrid_colbert", "hybrid", "dense", "sparse"]
 
 
-class PromptFixProposal(BaseModel):
-    """Итог `propose_prompt_fix`: новая версия промпта с меткой candidate."""
+class IndexPoint(BaseModel):
+    """Чанк для index_chunks: текст и метаданные идут в payload точки, три вектора — от models."""
 
-    name: str
-    version: int | None
-    label: str
-    text: str
-    rationale: str
-    source: Literal["langfuse", "local"]
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+    job_id: str = Field(min_length=1, max_length=64)
+    document_id: str = Field(min_length=1, max_length=64)
+    ordinal: int = Field(ge=0)
+    tokens: int = Field(ge=0, default=0)
+    text: str = Field(min_length=1, max_length=20_000, description="чистый текст для слайда")
+    source: str = Field(default="", max_length=255, description="имя файла")
+    headings: list[str] = Field(default_factory=list, max_length=8)
+    pages: list[int] = Field(default_factory=list, max_length=64)
+    element_type: str = Field(default="text", max_length=20)
+    language: str | None = Field(default=None, max_length=8)
+    dense: list[float] = Field(min_length=1)
+    sparse: SparseVector
+    colbert: dict[str, Any]  # float16 base64 (pptxgen_contracts.vectors.encode_matrix)
 
 
-class PromotionDecision(BaseModel):
-    """Итог `promote_prompt`: перевели ли кандидата в production и почему."""
+class QueryVectors(BaseModel):
+    """Векторы запроса для search_chunks: стратегия определяет, какие нужны."""
 
-    promoted: bool
-    name: str
-    version: int | None
-    reason: str
-    baseline: dict[str, float]
-    candidate: dict[str, float]
+    model_config = ConfigDict(extra="forbid")
+
+    dense: list[float] | None = None
+    sparse: SparseVector | None = None
+    colbert: dict[str, Any] | None = None
+
+
+class SearchHit(BaseModel):
+    chunk_id: str
+    score: float
+    document_id: str = ""
+    text: str = ""
+    source: str = ""
+    headings: list[str] = Field(default_factory=list)
+    pages: list[int] = Field(default_factory=list)
+    tokens: int = 0
+
+
+class IndexResult(BaseModel):
+    indexed: int
+    deleted: int = 0
+
+
+class SearchResult(BaseModel):
+    results: list[SearchHit]
+    strategy: str
+    cached: bool = False
+
+
+# ---------------------------------------------------------------- ошибки инструментов
 
 
 _TOOL_ERROR = re.compile(r"^(?:Error executing tool [\w-]+: )?([a-z_]+): (.*)$", re.DOTALL)
@@ -135,3 +145,16 @@ def parse_tool_error(text: str) -> tuple[str, str]:
     if match is None:
         return "tool_error", text.strip()[:500]
     return match.group(1), match.group(2)[:500]
+
+
+# Файлы кейсов датасета оценки, которые mcp put_eval_file кладёт в uploads/ (только право eval).
+EVAL_FILE_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".html": "text/html",
+    ".txt": "text/plain",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+}
+MAX_EVAL_FILE_BYTES = 20 * 1024 * 1024

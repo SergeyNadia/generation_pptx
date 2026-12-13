@@ -16,10 +16,8 @@ from app.core.ports import (
     DOCUMENT_UPDATABLE,
     JOB_UPDATABLE,
     AlreadyExistsError,
-    ChunkRecord,
     DocumentRecord,
     JobRecord,
-    NewChunk,
     NewDocument,
     NewVersion,
     NotFoundError,
@@ -29,7 +27,6 @@ from app.core.ports import (
     VersionRecord,
 )
 from app.db.models import (
-    Chunk,
     Document,
     Job,
     Presentation,
@@ -182,12 +179,6 @@ class SqlRepository:
             )
             if version is None:
                 raise NotFoundError(version_id)
-            ids = {item.chunk_id for item in unique.values()}
-            own = set(
-                s.scalars(select(Chunk.id).where(Chunk.owner_id == owner_id, Chunk.id.in_(ids)))
-            )
-            if ids - own:
-                raise NotFoundError(sorted(ids - own)[0])
             s.execute(delete(SlideSource).where(SlideSource.version_id == version_id))
             for item in unique.values():
                 s.add(
@@ -209,87 +200,20 @@ class SqlRepository:
             )
             return [SlideSourceRecord(r.slide_index, r.chunk_id, r.score) for r in rows]
 
-    # ── чанки
-    def replace_chunks(
-        self, owner_id: str, document_id: uuid.UUID, chunks: list[NewChunk]
-    ) -> list[ChunkRecord]:
-        if len({c.ordinal for c in chunks}) != len(chunks):
-            raise AlreadyExistsError("повтор ordinal в чанках документа")
+    def create_presentation(
+        self, owner_id: str, title: str, presentation_id: uuid.UUID | None = None
+    ) -> PresentationRecord:
         try:
             with self._session() as s, s.begin():
-                doc = s.scalar(
-                    select(Document).where(
-                        Document.id == document_id, Document.owner_id == owner_id
-                    )
+                row = Presentation(
+                    id=presentation_id or uuid.uuid4(), owner_id=owner_id, title=title
                 )
-                if doc is None:
-                    raise NotFoundError(document_id)
-                wanted = {c.id for c in chunks}
-                existing = {
-                    row.id: row
-                    for row in s.scalars(select(Chunk).where(Chunk.document_id == document_id))
-                }
-                stale = [chunk_id for chunk_id in existing if chunk_id not in wanted]
-                if stale:
-                    s.execute(delete(Chunk).where(Chunk.id.in_(stale)))
-                    s.flush()
-                rows = []
-                for chunk in chunks:
-                    row = existing.get(chunk.id)
-                    if row is None:
-                        row = Chunk(id=chunk.id, owner_id=owner_id, document_id=document_id)
-                        s.add(row)
-                    row.job_id = doc.job_id
-                    row.ordinal = chunk.ordinal
-                    row.text = chunk.text
-                    row.heading_path = list(chunk.heading_path)
-                    row.pages = list(chunk.pages)
-                    row.element_type = chunk.element_type
-                    row.language = chunk.language
-                    row.token_count = chunk.token_count
-                    row.text_hash = chunk.text_hash
-                    rows.append(row)
+                s.add(row)
                 s.flush()
-                for row in rows:
-                    s.refresh(row)
-                return sorted((_record(ChunkRecord, r) for r in rows), key=lambda r: r.ordinal)
+                s.refresh(row)
+                return _record(PresentationRecord, row)
         except IntegrityError as error:
-            raise AlreadyExistsError("конфликт чанков документа") from error
-
-    def list_chunks(self, owner_id: str, job_id: uuid.UUID) -> list[ChunkRecord]:
-        with self._session() as s:
-            rows = s.scalars(
-                select(Chunk)
-                .join(Document, Document.id == Chunk.document_id)
-                .where(Chunk.owner_id == owner_id, Chunk.job_id == job_id)
-                .order_by(Document.created_at, Document.id, Chunk.ordinal)
-            )
-            return [_record(ChunkRecord, row) for row in rows]
-
-    def get_chunks(
-        self, owner_id: str, job_id: uuid.UUID, chunk_ids: list[uuid.UUID]
-    ) -> list[ChunkRecord]:
-        if not chunk_ids:
-            return []
-        with self._session() as s:
-            rows = s.scalars(
-                select(Chunk).where(
-                    Chunk.owner_id == owner_id,
-                    Chunk.job_id == job_id,
-                    Chunk.id.in_(chunk_ids),
-                )
-            )
-            by_id = {row.id: _record(ChunkRecord, row) for row in rows}
-        return [by_id[c] for c in chunk_ids if c in by_id]
-
-    # ── презентации и версии
-    def create_presentation(self, owner_id: str, title: str) -> PresentationRecord:
-        with self._session() as s, s.begin():
-            row = Presentation(owner_id=owner_id, title=title)
-            s.add(row)
-            s.flush()
-            s.refresh(row)
-            return _record(PresentationRecord, row)
+            raise AlreadyExistsError(f"презентация {presentation_id} уже есть") from error
 
     def get_presentation(
         self, owner_id: str, presentation_id: uuid.UUID

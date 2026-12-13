@@ -1,12 +1,17 @@
-"""Стек в одном процессе для сквозных тестов: backend → mcp → llm, как в compose.
+"""Стек в одном процессе для сквозных тестов — та же цепочка, что в compose (карта уровня 1):
 
-- backend: настоящее приложение FastAPI (порты в памяти или Postgres/S3), ModelClient —
-  McpModelClient: MCP по HTTP с JWT backend (Ed25519);
-- mcp: настоящее приложение в uvicorn на свободном порту 127.0.0.1 (отдельный поток);
-  права спрашивает у backend (/internal/authz/check по HTTP с JWT mcp), модели — у llm;
-- llm: настоящее приложение FastAPI (fake-провайдер или мок), вход только с JWT mcp.
+    backend ──JWT backend──▶ llm ──JWT llm──▶ models
+                              └───JWT llm──▶ mcp ──JWT mcp──▶ backend (/internal/authz/check)
 
-Файлы mcp читает из того же хранилища, что пишет backend (как общий бакет SeaweedFS).
+- backend: настоящее приложение FastAPI (порты в памяти или Postgres/S3), LlmClient —
+  HttpLlmClient (POST /v1/jobs, поток NDJSON) к llm в процессе;
+- llm: настоящее приложение (Core Engine: граф, Deep Agent, правка, Quality Gate) со шлюзом
+  Gateway: бюджет и учёт в памяти (MemoryUsageStore), трейсы — MemoryTracer;
+- models: настоящее приложение (fake-провайдер или мок), принимает только JWT llm;
+- mcp: настоящее приложение в uvicorn на 127.0.0.1 (MCP по HTTP, как контейнер), доступ
+  спрашивает у backend по HTTP с JWT mcp.
+
+Файлы mcp пишет и читает в том же хранилище, что backend (как общий бакет SeaweedFS).
 """
 
 import socket
@@ -19,27 +24,36 @@ from typing import Any
 
 import httpx
 import uvicorn
-from app.adapters.mcp_client import McpModelClient
+from app.adapters.llm_client import HttpLlmClient
 from app.adapters.memory import MemoryFileStore, MemoryRepository
 from app.api.deps import Container
 from app.core.ports import FileStore, Repository, RunContext
 from app.main import create_app as create_backend
 from app.settings import Settings as BackendSettings
 from fastapi.testclient import TestClient
-from llm_service.main import create_app as create_llm
-from llm_service.provider import FakeProvider, Provider
-from llm_service.roles import build_pools, build_roles
-from llm_service.service import LlmService
-from llm_service.settings import Settings as LlmSettings
-from llm_service.tracing import MemoryTracer
-from llm_service.usage import MemoryUsageStore
+from langgraph.checkpoint.memory import InMemorySaver
+from llm_engine.clients.mcp import McpClient
+from llm_engine.clients.models import ModelsClient
+from llm_engine.core.agent import models_chat_model
+from llm_engine.core.prompt_store import PromptStore
+from llm_engine.engine import build_runner
+from llm_engine.gateway import Gateway
+from llm_engine.langfuse_hub import MemoryHub
+from llm_engine.main import Engine
+from llm_engine.main import create_app as create_llm
+from llm_engine.ports import RunContext as EngineContext
+from llm_engine.settings import Settings as LlmSettings
+from llm_engine.tracing import MemoryTracer
+from llm_engine.usage import MemoryUsageStore
 from mcp_service.access import AccessControl, HttpAuthzBackend
-from mcp_service.autofix import PromptFixer
-from mcp_service.langfuse_hub import MemoryHub
-from mcp_service.llm_client import LlmClient
 from mcp_service.server import ServiceState
 from mcp_service.server import create_app as create_mcp
 from mcp_service.settings import Settings as McpSettings
+from models_service.main import create_app as create_models
+from models_service.provider import FakeProvider, Provider
+from models_service.roles import build_pools, build_roles
+from models_service.service import ModelsService
+from models_service.settings import Settings as ModelsSettings
 from pptxgen_contracts.storage_keys import validate_key
 from pptxgen_contracts.testing import private_key, signer, trusted
 from pydantic import SecretStr
@@ -56,6 +70,22 @@ class BackendFilesForMcp:
 
     def put(self, key: str, data: bytes, content_type: str, allowed: tuple[str, ...]) -> None:
         self.files.put(validate_key(key, allowed), data, content_type)
+
+
+class AppTransport(httpx.BaseTransport):
+    """Синхронный httpx-транспорт к ASGI-приложению в процессе (вместо сети между контейнерами)."""
+
+    def __init__(self, app: Any) -> None:
+        self.client = TestClient(app)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        answer = self.client.request(
+            request.method,
+            request.url.raw_path.decode(),
+            content=request.read(),
+            headers={k: v for k, v in request.headers.items() if k.lower() != "host"},
+        )
+        return httpx.Response(answer.status_code, headers=answer.headers, content=answer.content)
 
 
 def free_port() -> int:
@@ -94,9 +124,10 @@ class Uvicorn:
 class Stack:
     container: Container
     backend: TestClient
-    models: McpModelClient
-    llm: LlmService
-    usage: MemoryUsageStore
+    llm_app: Any
+    gateway: Gateway
+    models: ModelsService
+    usage: Any  # MemoryUsageStore или UsageStore (база llm в Postgres)
     tracer: MemoryTracer
     mcp_state: ServiceState
     mcp: Uvicorn
@@ -114,14 +145,14 @@ class Stack:
 
     def run_context(
         self, login: str = "alice", scenario: str = "generate", step: str = "plan"
-    ) -> RunContext:
-        """Задача в работе: права у backend выдаются только на неё и её run_id."""
+    ) -> EngineContext:
+        """Задача в работе: backend разрешает инструменты только ей и её run_id."""
         owner = self.user(login)
         repo = self.container.repo
         job = repo.create_job(owner, "запрос")
         run_id = uuid.uuid4()
         repo.update_job(owner, job.id, status="running", scenario=scenario, run_id=run_id)
-        return RunContext(owner, run_id, job.id, Decimal("0.20"), step=step)
+        return EngineContext(owner, run_id, job.id, Decimal("0.20"), step=step)
 
     def login(self, login: str = "alice", password: str = "password123") -> dict[str, str]:  # noqa: S107
         self.backend.post("/auth/register", json={"login": login, "password": password})
@@ -136,85 +167,101 @@ def build_stack(
     *,
     files: FileStore | None = None,
     repo: Repository | None = None,
-    llm_settings: dict[str, Any] | None = None,
+    models_settings: dict[str, Any] | None = None,
     provider: Provider | None = None,
     encoders: Any = None,
     mcp_state: ServiceState | None = None,
-    checkpointer: Any = None,
     autostart: bool = False,
     agent_model: Any = None,
     backend_settings: dict[str, Any] | None = None,
+    llm_settings: dict[str, Any] | None = None,
+    checkpointer: Any = None,
+    usage: Any = None,
 ) -> Stack:
     files = files or MemoryFileStore()
     repo = repo or MemoryRepository()
 
+    # ── models
+    settings_models = ModelsSettings(
+        **{
+            "trusted_service_keys": trusted("llm"),
+            "llm_provider_mode": "fake",
+            **(models_settings or {}),
+        }
+    )
+    models = ModelsService(
+        settings_models,
+        build_roles(settings_models),
+        provider or FakeProvider(),
+        encoders=encoders,
+        pools=build_pools(settings_models),
+    )
+    models_app = create_models(settings_models, run_startup=False, service=models)
+
+    # ── mcp (порт известен заранее: llm и backend должны знать адрес)
+    mcp_port = free_port()
+    state = mcp_state or ServiceState()
+    state.storage = state.storage or BackendFilesForMcp(files)
+
+    # ── llm
+    llm_signer = signer("llm")
     settings_llm = LlmSettings(
         **{
-            "trusted_service_keys": trusted("mcp"),
-            "llm_provider_mode": "fake",
+            "env": "test",
+            "trusted_service_keys": trusted("backend", "worker"),
+            "service_jwt_private_key": SecretStr(private_key("llm")),
+            "models_url": "http://models",
+            "mcp_url": f"http://127.0.0.1:{mcp_port}",
             **(llm_settings or {}),
         }
     )
-    usage, tracer = MemoryUsageStore(), MemoryTracer()
-    llm = LlmService(
-        settings_llm,
-        build_roles(settings_llm),
-        provider or FakeProvider(),
-        usage,
-        tracer,
-        encoders=encoders,
-        pools=build_pools(settings_llm),
+    usage = usage if usage is not None else MemoryUsageStore()
+    tracer, hub = MemoryTracer(), MemoryHub()
+    models_client = ModelsClient("http://models", llm_signer, transport=AppTransport(models_app))
+    mcp_client = McpClient(settings_llm.mcp_url, llm_signer, 60)
+    gateway = Gateway(models_client, mcp_client, usage, tracer, settings_llm.max_budget_usd)
+    factory = agent_model or models_chat_model(
+        gateway,
+        llm_signer,
+        "http://models",
+        http_client=httpx.Client(transport=AppTransport(models_app)),
     )
-    llm_app = create_llm(settings_llm, run_startup=False, service=llm)
+    runner = build_runner(
+        settings_llm, gateway, PromptStore(hub, ttl_s=0), checkpointer or InMemorySaver(), factory
+    )
+    engine = Engine(runner=runner, gateway=gateway, slots=threading.BoundedSemaphore(4))
+    llm_app = create_llm(settings_llm, run_startup=False, engine=engine)
 
-    mcp_signer = signer("mcp")
-    state = mcp_state or ServiceState()
-    state.storage = state.storage or BackendFilesForMcp(files)
-    state.llm = LlmClient("http://llm", mcp_signer, transport=httpx.ASGITransport(app=llm_app))
-    hub = state.hub if isinstance(state.hub, MemoryHub) else MemoryHub()
-    state.hub = hub
-    state.fixer = PromptFixer(hub, state.llm, 0.02, 0.05)
-    if state.retriever is not None:
-        state.retriever.llm = state.llm
-
-    port = free_port()
+    # ── backend
     settings = BackendSettings(
         **{
             "env": "test",
             "jwt_secret": SecretStr("s" * 40),
-            "mcp_url": f"http://127.0.0.1:{port}",
+            "llm_url": "http://llm",
             "service_jwt_private_key": SecretStr(private_key("backend")),
             "trusted_service_keys": trusted("mcp"),
             **(backend_settings or {}),
         }
     )
-    models = McpModelClient(settings.mcp_url, signer("backend"), 60)
-    container = Container(
-        settings,
-        repo,
-        files,
-        models,
-        checkpointer=checkpointer,
-        autostart=autostart,
-        agent_model=agent_model,
-    )
+    llm = HttpLlmClient("http://llm", signer("backend"), 120, transport=AppTransport(llm_app))
+    container = Container(settings, repo, files, llm, autostart=autostart)
     backend_app = create_backend(settings, run_startup=False, container=container)
+
+    # ── mcp: доступ решает backend
     state.access = AccessControl(
         HttpAuthzBackend(
-            "http://backend", mcp_signer, transport=httpx.ASGITransport(app=backend_app)
+            "http://backend", signer("mcp"), transport=httpx.ASGITransport(app=backend_app)
         ),
         state.cache,
     )
-    mcp_settings = McpSettings(
-        trusted_service_keys=trusted("backend", "worker"), mcp_allowed_hosts="127.0.0.1:*"
-    )
-    mcp_app = create_mcp(mcp_settings, run_startup=False, state=state)
-    server = Uvicorn(mcp_app, port)
+    mcp_settings = McpSettings(trusted_service_keys=trusted("llm"), mcp_allowed_hosts="127.0.0.1:*")
+    server = Uvicorn(create_mcp(mcp_settings, run_startup=False, state=state), mcp_port)
     return Stack(
         container=container,
         backend=TestClient(backend_app),
+        llm_app=llm_app,
+        gateway=gateway,
         models=models,
-        llm=llm,
         usage=usage,
         tracer=tracer,
         mcp_state=state,
@@ -222,3 +269,8 @@ def build_stack(
         hub=hub,
         settings=settings,
     )
+
+
+def run_ctx(owner: str, job: uuid.UUID) -> RunContext:
+    """Контекст backend для прямых вызовов HttpLlmClient в тестах."""
+    return RunContext(owner, uuid.uuid4(), job, Decimal("0.20"), step="test")

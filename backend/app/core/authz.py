@@ -1,84 +1,49 @@
-"""Права на операции с LLM и инструментами — ответ backend на вопрос mcp (замечание п. 3).
+"""Доступ к операциям mcp — ответ backend на вопрос mcp (схема 3.4).
 
-mcp проверяет доступ централизованно (п. 2), но источник правды о пользователях, задачах
-и файлах — backend: POST /internal/authz/check (JWT mcp, право authz) → AccessPolicy.decide.
+mcp проверяет JWT llm и ключи файлов сам, но решение «разрешено ли действие» принимает
+backend: у него данные о пользователях и задачах. POST /internal/authz/check (JWT mcp,
+право authz) → AccessPolicy.decide.
 
 Правила:
 1. Владелец существует и активен (svc-* — пользователи режима B, если он включён; оценка —
-   по праву eval, его даёт только CLI оценки внутри backend).
+   по праву eval, его даёт только прогон оценки в llm).
 2. Ключи файлов — только свои; файл загрузки — только своей задачи.
 3. Есть задача — она своя, в работе (queued, running), run_id совпадает с запуском задачи,
-   а действие разрешено сценарием: генерации не нужен parse_document, правке — ретривер.
+   а действие разрешено сценарием: генерации не нужен parse_document, правке — Retriever.
 4. Задачи ещё нет (загрузка, до записи в базу) — только антивирус файлов этой загрузки.
-5. Роль judge, оценки, датасеты и автоисправление — только с правом eval.
-Ответ: allow/deny с причиной, бюджет запуска (его mcp передаст в llm) и срок жизни ответа.
+5. check_prompt и put_eval_file — только с правом eval.
+Ответ: allow/deny с причиной и срок жизни ответа (столько mcp может держать его в кэше).
 """
 
 import uuid
-from decimal import Decimal
 
-from pptxgen_contracts.gateway_api import (
-    ACTION_CHAT,
-    ACTION_EMBED,
-    ACTION_EVAL,
-    ACTION_INDEX,
-    ACTION_PROMPT_READ,
-    ACTION_RETRIEVE,
-    ACTION_TOKENS,
-    ACTION_USAGE,
-    TOOL_ACTIONS,
-    AuthzDecision,
-    AuthzRequest,
-)
+from pptxgen_contracts.gateway_api import TOOL_ACTIONS, AuthzDecision, AuthzRequest
 
 from app.core.ports import JobRecord, Repository
 
 ACTIVE = frozenset({"queued", "running"})
-COMMON = frozenset({ACTION_TOKENS, ACTION_USAGE, ACTION_PROMPT_READ})
-GENERATE = COMMON | {
-    ACTION_CHAT.format(role="orchestrator"),
-    ACTION_CHAT.format(role="slide-writer"),
-    TOOL_ACTIONS["find_image"],
-    TOOL_ACTIONS["render_preview"],
-}
+_T = TOOL_ACTIONS
+FINISH = frozenset({_T["render_preview"], _T["check_pptx"], _T["find_image"]})
+GENERATE = FINISH | {_T["build_pptx"]}
+DOCUMENTS = frozenset({_T["parse_document"], _T["index_chunks"], _T["search_chunks"]})
 SCENARIO_ACTIONS: dict[str, frozenset[str]] = {
-    "generate": frozenset(GENERATE),
-    "from_docs": frozenset(
-        GENERATE | {TOOL_ACTIONS["parse_document"], ACTION_EMBED, ACTION_INDEX, ACTION_RETRIEVE}
-    ),
-    "rebuild": frozenset(
-        GENERATE | {TOOL_ACTIONS["parse_document"], ACTION_EMBED, ACTION_INDEX, ACTION_RETRIEVE}
-    ),
-    "edit": frozenset(
-        COMMON
-        | {
-            ACTION_CHAT.format(role="orchestrator"),
-            TOOL_ACTIONS["find_image"],
-            TOOL_ACTIONS["render_preview"],
-        }
-    ),
+    "generate": GENERATE,
+    "from_docs": GENERATE | DOCUMENTS,
+    "rebuild": GENERATE | DOCUMENTS,
+    "edit": FINISH | {_T["inspect_pptx"], _T["edit_pptx"]},
 }
-EVAL_ONLY = frozenset({ACTION_CHAT.format(role="judge"), ACTION_EVAL})
+EVAL_ONLY = frozenset({_T["check_prompt"], _T["put_eval_file"]})
 EVAL_OWNER = "eval"
 
 
 class AccessPolicy:
-    def __init__(
-        self,
-        repo: Repository,
-        budget_usd: Decimal,
-        ttl_s: int = 30,
-        service_owners: bool = False,
-    ) -> None:
+    def __init__(self, repo: Repository, ttl_s: int = 30, service_owners: bool = False) -> None:
         self.repo = repo
-        self.budget_usd = budget_usd
         self.ttl_s = ttl_s
         self.service_owners = service_owners  # режим B включён (SERVICE_ACCESS_KEY)
 
     def allow(self, reason: str = "") -> AuthzDecision:
-        return AuthzDecision(
-            allow=True, reason=reason, budget_usd=self.budget_usd, ttl_s=self.ttl_s
-        )
+        return AuthzDecision(allow=True, reason=reason, ttl_s=self.ttl_s)
 
     def deny(self, reason: str) -> AuthzDecision:
         return AuthzDecision(allow=False, reason=reason, ttl_s=5)
@@ -94,10 +59,8 @@ class AccessPolicy:
         if request.action in EVAL_ONLY and not request.eval:
             return self.deny("действие только для оценки качества")
         if request.eval:
-            return self.allow("оценка")  # право eval выдаёт только CLI оценки внутри backend
+            return self.allow("оценка")  # право eval — только у прогона оценки в llm
         if request.job_id is None:
-            if request.action == ACTION_PROMPT_READ:
-                return self.allow()
             return self.deny("операция вне задачи")
         job_id = _uuid(request.job_id)
         if job_id is None:

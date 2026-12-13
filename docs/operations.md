@@ -1,21 +1,22 @@
 # Эксплуатация
 
 Раздел 10.2 контекста: один сервер, `docker compose`, миграции выполняют сами сервисы при
-старте (backend — базы `app` и `checkpoints`, llm — `llm`); реплики стартуют одновременно,
+старте (backend — база `app`, llm — базы `llm` и `checkpoints`); реплики стартуют одновременно,
 поэтому миграции идут под advisory-блокировкой Postgres.
 
 ## Состояние
 
 ```bash
-docker compose ps                     # двенадцать сервисов, все реплики healthy
+docker compose ps                     # четырнадцать сервисов, все реплики healthy
 python scripts/check_stack.py         # реплики, балансировщики, JWT, сети, секреты, ACL Redis
-curl -si localhost:8000/health        # backend: postgres, checkpoints, s3, redis; X-Upstream — реплика
-docker compose logs -f backend worker mcp llm
+curl -si localhost:8000/health        # backend: postgres, s3, redis; X-Upstream — реплика
+docker compose logs -f backend worker llm models mcp
 ```
 
-`/health` у llm (изнутри сети) показывает роли моделей (`role:<имя>`: ok или причина),
-состояние деплойментов пулов и векторы; у mcp — Qdrant, ClamAV, Redis. Трейсы, оценки,
-промпты и датасеты — в Langfuse (по `run_id`), сводка расхода — инструмент mcp `run_usage`.
+`/health` у models (изнутри сети) показывает роли моделей (`role:<имя>`: ok или причина),
+состояние деплойментов пулов и векторы; у llm — базы `llm` и `checkpoints` и свободные слоты
+задач; у mcp — Qdrant, ClamAV, Redis. Трейсы, оценки, промпты и датасеты — в Langfuse
+(по `run_id`), расход запуска — таблица `usage_log` базы `llm`, итог приходит в задачу backend.
 
 Очередь задач:
 
@@ -27,7 +28,8 @@ docker compose exec redis redis-cli --user backend --pass "$REDIS_BACKEND_PASSWO
 
 Задача, которую worker взял и не подтвердил за `JOB_VISIBILITY_S` (упал контейнер),
 забирается другим worker; после `JOB_MAX_DELIVERIES` попыток она уходит в `q:jobs:dead`,
-а задача помечается ошибкой. Продолжение графа после сбоя — с чекпоинта Postgres.
+а задача помечается ошибкой. Продолжение графа после сбоя — с чекпоинта в базе `checkpoints`
+(llm, thread_id = id задачи): повторная доставка даёт те же id презентации и версии.
 
 ## Резервные копии
 
@@ -93,21 +95,23 @@ python scripts/load_test.py --base-url http://localhost:8000 --users 4 --duratio
 пользователей × 3 задачи): 60 из 60 задач, 0 ошибок, ~265 задач/мин, p95 опроса 0,04 с,
 p95 `register`/`login` ~1,9 с — argon2id намеренно медленный, это предел по входам в
 секунду, а не утечка. Узкое место на настоящих моделях — время ответа провайдера:
-`JOB_WORKERS` × `WORKER_REPLICAS` — число одновременных задач, `LLM_REPLICAS` и
-деплойменты ролей — пропускная способность моделей. Кэши: векторы запросов в llm (Redis,
-`EMBED_CACHE_TTL_S`), результаты поиска и решения о правах в mcp (сбрасываются при
-переиндексации задачи).
+`JOB_WORKERS` × `WORKER_REPLICAS` и `LLM_JOB_WORKERS` × `LLM_REPLICAS` — число одновременных
+задач, `MODELS_REPLICAS` и деплойменты ролей — пропускная способность моделей. Кэши: векторы
+в models (Redis, `EMBED_CACHE_TTL_S`), результаты поиска и решения о доступе в mcp
+(поиск сбрасывается при переиндексации задачи).
 
 ## Частые проблемы
 
 | Симптом | Причина и что делать |
 |---|---|
 | backend не стартует: «слабые секреты в prod» | замените `change-me` и короткие значения в `.env` |
-| `/health` llm: `role:judge: fail: …семейство…` | судья той же модели, что генератор — выберите другую `JUDGE_MODEL` |
+| `/health` models: `role:judge: fail: …семейство…` | судья той же модели, что генератор — выберите другую `JUDGE_MODEL` |
 | задачи `budget_exceeded` | поднять `BUDGET_USD` (не выше `MAX_BUDGET_USD` у llm) или упростить запрос |
 | превью не строятся (замечание в версии) | логи mcp: LibreOffice, память контейнера (`mem_limit`) |
 | вход — 429 | 10 неудачных попыток на логин за 5 минут; подождать `Retry-After` |
 | `POST /jobs` — 503 | очередь заполнена (`QUEUE_MAX_LENGTH`): добавить `WORKER_REPLICAS` |
-| операции с моделями — `forbidden: …` | mcp получил отказ от backend: задача завершена, чужой ключ или run_id; при `backend unreachable` — проверить backend и `MCP_JWT_PUBLIC_KEY` |
+| инструменты — `forbidden: …` | mcp получил отказ от backend: задача завершена, чужой ключ или run_id, действие не нужно сценарию; при `backend unreachable` — проверить backend и `MCP_JWT_PUBLIC_KEY` |
+| задачи ждут, в логах worker `busy` | все слоты llm заняты: добавить `LLM_REPLICAS` или `LLM_JOB_WORKERS` |
 | 401 между сервисами | ключи JWT не совпадают: `make env`, затем `docker compose up -d` |
-| `provider_unavailable` | все деплойменты роли на паузе после 429/5xx — `/health` llm, ключи и лимиты провайдера |
+| `provider_unavailable` | все деплойменты роли на паузе после 429/5xx — `/health` models, ключи и лимиты провайдера |
+| llm: `permission denied for database checkpoints` | том Postgres создан до переноса чекпоинтов в llm: `docker compose exec postgres sh /docker-entrypoint-initdb.d/00-init.sh` |

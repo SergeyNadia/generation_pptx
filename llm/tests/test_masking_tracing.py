@@ -4,7 +4,7 @@ import json
 from decimal import Decimal
 
 import pytest
-from llm_service.tracing import LangfuseTracer, TraceEvent
+from llm_engine.tracing import LangfuseTracer, TraceEvent
 from pptxgen_contracts.masking import mask_payload, mask_text
 
 

@@ -23,7 +23,7 @@ def pinned() -> dict[str, str]:
 def locked(root: str = "pptxgen-mcp") -> dict[str, str]:
     """Версии из uv.lock, которые попадают в образ сервиса root (его замыкание зависимостей).
 
-    Образы llm и mcp собираются отдельно: общий uv.lock может держать для llm другую версию
+    Образы models и mcp собираются отдельно: общий uv.lock может держать для models другую версию
     пакета (например, huggingface-hub для fastembed), и в образ mcp она не попадает.
     """
     lock = tomllib.loads((REPO / "uv.lock").read_text(encoding="utf-8"))
@@ -49,7 +49,7 @@ def test_no_cuda_or_torch_in_requirements() -> None:
 def test_mcp_closure_is_computed() -> None:
     closure = locked()
     assert {"pptxgen-mcp", "pptxgen-contracts", "qdrant-client", "mcp"} <= set(closure)
-    assert "fastembed" not in closure  # модели векторов — в llm, не в mcp
+    assert "fastembed" not in closure  # модели векторов — в models, не в mcp
 
 
 def test_versions_match_uv_lock() -> None:

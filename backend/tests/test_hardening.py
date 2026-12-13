@@ -1,7 +1,5 @@
 """Этап 12: ограничение попыток входа, вход по ключу сервиса (режим B), слабый ключ."""
 
-from typing import Any
-
 import pytest
 from app.security.ratelimit import RateLimiter
 from app.settings import Settings
@@ -124,40 +122,3 @@ def test_weak_service_key_rejected_in_prod() -> None:
     assert ok.check_secrets() == []
     off = settings.model_copy(update={"service_access_key": SecretStr("")})
     assert off.check_secrets() == []
-
-
-def test_agent_has_no_shell_or_network_tools() -> None:
-    """LLM06: у Deep Agent нет выполнения команд и сети — только наши 4 инструмента и
-    виртуальная ФС deepagents в состоянии агента (StateBackend), без доступа к диску."""
-    from deepagents import create_deep_agent
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-    from langchain_core.messages import AIMessage
-
-    bound: list[str] = []
-
-    class Model(GenericFakeChatModel):
-        def bind_tools(self, tools: Any, **kwargs: Any) -> "Model":
-            bound.extend(getattr(t, "name", None) or t.get("name", "") for t in tools)
-            return self
-
-    agent = create_deep_agent(
-        model=Model(messages=iter([AIMessage(content="ok")])), tools=[], system_prompt="x"
-    )
-    agent.invoke({"messages": [{"role": "user", "content": "hi"}]})
-    assert bound
-    assert not {"execute", "shell", "bash", "fetch", "http_request"} & set(bound)
-
-
-def test_system_prompts_hold_no_secrets() -> None:
-    """LLM07: утечка системного промпта ничего не раскрывает — в нём нет ключей, адресов
-    сервисов и данных других пользователей; защита держится на коде, а не на промпте."""
-    import re
-
-    from app.core import prompts
-    from app.core.prompt_store import BUNDLED
-
-    texts = [spec.text for spec in BUNDLED.values()]
-    texts += [v for k, v in vars(prompts).items() if k.isupper() and isinstance(v, str)]
-    assert len(texts) >= 7
-    for text in texts:
-        assert not re.search(r"https?://|sk-|api[_-]?key|token|password|секрет", text, re.I)

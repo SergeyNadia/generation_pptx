@@ -9,7 +9,6 @@ from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
 
-from psycopg.conninfo import make_conninfo
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
@@ -25,13 +24,12 @@ class Settings(BaseSettings):
 
     env: Literal["dev", "test", "prod"] = "dev"
 
-    # ── postgres: базы app и checkpoints (роль app_user) ──
+    # ── postgres: только база app (роль app_user); checkpoints и llm — у сервиса llm ──
     pg_host: str = "postgres"
     pg_port: int = 5432
     app_db_user: str = "app_user"
     app_db_password: SecretStr = SecretStr("")
     app_db_name: str = "app"
-    checkpoints_db_name: str = "checkpoints"
 
     # ── seaweedfs (S3 API): только внутренний адрес; браузер получает файлы от backend ──
     s3_endpoint: str = "http://seaweedfs:8333"
@@ -40,14 +38,14 @@ class Settings(BaseSettings):
     s3_bucket: str = "pptxgen"
     s3_region: str = "us-east-1"
 
-    # ── mcp: шлюз всех операций с моделями и инструментами (backend → mcp → llm) ──
-    mcp_url: str = "http://mcp-lb:8100"
-    mcp_timeout_s: float = 300.0
+    # ── llm: Core Engine за балансировщиком (backend → llm, карта уровня 1) ──
+    llm_url: str = "http://llm-lb:8300"
+    llm_timeout_s: float = 120.0  # между событиями потока задачи (llm шлёт heartbeat)
 
     # ── JWT между сервисами (Ed25519) ──
     service_id: Literal["backend", "worker"] = "backend"  # от чьего имени подписываем вызовы
     service_jwt_private_key: SecretStr = SecretStr("")
-    # Кому можно в /internal (запрос прав): «mcp:<открытый ключ>». Пусто — закрыто для всех.
+    # Кому можно в /internal (запрос доступа): «mcp:<открытый ключ>». Пусто — закрыто для всех.
     trusted_service_keys: str = ""
     authz_ttl_s: int = 30  # сколько mcp может кэшировать разрешение
 
@@ -70,30 +68,13 @@ class Settings(BaseSettings):
 
     # ── лимиты (ТЗ) ──
     budget_usd: Decimal = Decimal("0.20")
-    max_slides: int = 20
     max_files: int = 10
     max_file_mb: int = 20
-    job_timeout_s: int = 600
-    recursion_limit_generate: int = 60
-    recursion_limit_edit: int = 30
-    json_retries: int = 2
 
-    # ── документы и RAG (раздел 5.2): стартовые значения, подбираются на датасете ──
-    chunk_target_min: int = 300
-    chunk_target_max: int = 400
-    chunk_min_tokens: int = 80
-    chunk_max_tokens: int = 512  # не больше лимита входа модели эмбеддингов
-    quality_min_text_chars: int = 200
-    allowed_languages: str = "ru,en"
-    context_budget_tokens: int = 3500
-    search_top_k: int = 20
-
-    # ── генерация (раздел 5.3) ──
-    allowed_link_hosts: str = ""  # белый список хостов ссылок в тексте слайдов, через запятую
-    pptx_template: str = ""  # путь к шаблону .pptx; пусто — встроенный шаблон python-pptx
-    job_workers: int = 2  # одновременно выполняемых задач в одном воркере (потоки)
+    # ── задачи ──
+    job_timeout_s: int = 600  # SSE держит поток не дольше (плюс минута запаса)
+    job_workers: int = 2  # одновременно передаваемых в llm задач в одном воркере (потоки)
     core_engine: Literal["graph", "agent"] = "graph"  # режим по умолчанию (этап 7b)
-    agent_recursion_limit: int = 100  # шаги Deep Agent: вызов модели и инструментов
 
     @property
     def max_file_bytes(self) -> int:
@@ -103,16 +84,6 @@ class Settings(BaseSettings):
     def max_request_bytes(self) -> int:
         """Верхняя граница тела multipart-запроса: все файлы плюс запас на поля и заголовки."""
         return self.max_files * self.max_file_bytes + 1024 * 1024
-
-    @property
-    def allowed_language_set(self) -> frozenset[str]:
-        return frozenset(x.strip().lower() for x in self.allowed_languages.split(",") if x.strip())
-
-    @property
-    def allowed_link_host_set(self) -> frozenset[str]:
-        return frozenset(
-            x.strip().lower().rstrip(".") for x in self.allowed_link_hosts.split(",") if x.strip()
-        )
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -126,16 +97,6 @@ class Settings(BaseSettings):
             host=self.pg_host,
             port=self.pg_port,
             database=self.app_db_name,
-        )
-
-    def checkpoints_conninfo(self) -> str:
-        """Строка подключения libpq для чекпойнтера LangGraph (база checkpoints)."""
-        return make_conninfo(
-            host=self.pg_host,
-            port=self.pg_port,
-            dbname=self.checkpoints_db_name,
-            user=self.app_db_user,
-            password=self.app_db_password.get_secret_value(),
         )
 
     def weak_secrets(self, issues_tokens: bool = True) -> list[str]:
@@ -159,7 +120,7 @@ class Settings(BaseSettings):
         """prod: отказ при слабых секретах, dev/test: предупреждение.
 
         Пустой JWT_SECRET у API — отказ всегда (воркер токены пользователей не выдаёт).
-        Без закрытого ключа сервиса — отказ всегда: mcp не примет ни одного вызова.
+        Без закрытого ключа сервиса — отказ всегда: llm не примет ни одного вызова.
         """
         if issues_tokens and not self.jwt_secret.get_secret_value():
             raise RuntimeError("JWT_SECRET не задан: без него токены можно подделать")

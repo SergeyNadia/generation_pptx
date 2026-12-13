@@ -647,3 +647,57 @@ init-скрипта на новом месте, Qdrant с конфигом из 
 сборки; `make test-infra-up`.
 
 **Предложение к разделу 7.1:** заменить схему `services/<сервис>/` на структуру выше.
+
+## Архитектура по трём схемам (карта системы, сквозной путь, внутренние конвейеры)
+
+**Сделано:** проект перестроен по схемам уровней 1–3. Было: backend выполнял граф и ходил в
+шлюз mcp, mcp — в llm (модели). Стало: backend запускает задачу в **llm** (Core Engine), llm
+вызывает **models** (все модели) и **mcp** (инструменты), mcp спрашивает backend о доступе.
+14 сервисов: frontend, api-lb, backend, worker, postgres, redis, llm-lb, llm, models-lb, models,
+mcp-lb, mcp, qdrant, seaweedfs. Файлы перенесены через `git mv`.
+
+| Где был код | Где теперь |
+|---|---|
+| `llm/llm_service` (модели, пулы, векторы) | `models/models_service` (без базы и Langfuse) |
+| backend `app/core/{graph,generation,agent,ingest,chunking,context,quality,edit_service,finish,runner,prompts,prompt_store,structured,language}`, `app/eval` | `llm/llm_engine/core`, `llm/llm_engine/eval` |
+| учёт `usage_log`, трейсы (`models_service`), Langfuse и autofix (mcp) | `llm/llm_engine` (`usage.py`, `tracing.py`, `langfuse_hub.py`, `core/prompt_fixer.py`) |
+| backend `pptx_builder`, `editing`, `checks`, `output_filter`, `textfit` | `mcp/mcp_service/decks` |
+| backend `core/schemas.py` | `libs/contracts/pptxgen_contracts/slides.py` |
+
+**Решения:**
+
+| Тема | Решение | Почему |
+|---|---|---|
+| Задача backend → llm | [Решение] `POST /v1/jobs` (JWT backend/worker, scope `jobs`; в ctx owner_id, run_id, job_id, бюджет) → поток NDJSON: `status`, `document` (итог Quality Gate), `result` или `error`, heartbeat 15 с. Антивирус загрузки — `POST /v1/tools/scan_file` (scope `scan`) → mcp | Схема уровня 2: backend не знает о моделях и инструментах, получает только события и итог |
+| id результата | [Решение] backend выдаёт `uuid5(job_id, "presentation" / "version" / "source")` до запуска и сверяет ключи версий в итоге (свой владелец, своя презентация и версия) | Повторная доставка задачи даёт те же ключи; llm не может записать чужую версию |
+| Слоты llm | [Решение] `LLM_JOB_WORKERS` на реплику; занято — 503 `busy`, та же задача в той же реплике — 409; worker не подтверждает сообщение, задачу берёт другой | Ограничение нагрузки на модели без потери задач; граф продолжает с чекпоинта (thread_id = job_id) |
+| Бюджет и учёт | [Решение] шлюз llm проверяет остаток по базе `llm` перед каждым вызовом и кладёт его в JWT для models; models отказывает при остатке ≤ 0; расход из ответа models пишет llm. Deep Agent — ChatOpenAI → models `/v1/chat/completions` с httpx-авторизацией `ModelsCallAuth` (та же проверка и учёт) | Схема уровня 3: бюджет и usage — в БД llm; models без состояния |
+| Чекпоинты | [Решение] база `checkpoints` принадлежит `llm_user`; init-скрипт передаёт базу и таблицы (идемпотентно); у app_user доступа нет | Граф живёт в llm. Существующий том — перезапуск init-скрипта |
+| Retriever | [Решение] векторы считает models (через llm), mcp `index_chunks` принимает готовые точки (текст и метаданные в payload), `search_chunks` — векторы запроса; удаление устаревших точек — на последней партии (`keep_ids`). Таблицы chunks в app больше нет (миграция 0004), slide_sources хранит id точки | mcp не вызывает модели (схема); текст для контекста слайда приходит из payload |
+| Права backend | [Решение] действия `tool.*`, `rag.index`, `rag.search`, `eval.*` по сценарию задачи; ответ без бюджета | Бюджет теперь у llm |
+| Оценка | [Решение] прогон в llm; файлы кейса — новым инструментом mcp `put_eval_file` (только право eval, тот же список типов, что у Gate), затем scan_file / parse_document / inspect_pptx как у задачи; колода для правки собирается build_pptx. В оценке `.exe` отклоняет `put_eval_file`, пустой запрос — проверка кейса; сам Security Gate и роутер проверяют тесты backend | Оценка идёт тем же путём, что задача, но без backend |
+| Redis, очередь, балансировщики | [Решение] оставлены (на схемах их нет, но это требования преподавателя к нагрузке); ACL: models `models:*` вместо llm | Не теряем очереди, балансировку и кэши |
+| Сети | [Решение] 14 сетей: llm видит jobs, tools, models, llmdata, egress; models — models, models-cache, models-egress; mcp — tools, authz, cache, storage, vectors, egress | Каждый сервис видит только тех, с кем говорит по схеме |
+| mypy | [Решение] `ignore_missing_imports` только для пакетов без типов (Docling, RAGAS, DeepEval, pypdfium2, snowballstemmer) | Глобальный флаг скрыл два битых импорта backend после переноса кода |
+
+**Найдено и исправлено по ходу:** `HealthResponse` не допускал сервис `models`; повтор id
+презентации в `SqlRepository` давал `IntegrityError`; миграция 0004 после отката падала на
+отсутствующем внешнем ключе; фейк llm при правке всегда отдавал 2 слайда; модуль `mcp` из
+папки сервиса заслонял MCP SDK в pytest (корневой conftest загружает SDK первым).
+
+**Проверено запуском:** 902 теста Python (801 без инфраструктуры и интеграционные на
+настоящих Postgres 16, Qdrant, SeaweedFS, Redis: миграции app и llm, чекпоинты в базе
+checkpoints под llm_user, продолжение задачи с чекпоинта Postgres, учёт в usage_log, mcp и
+backend по HTTP с JWT llm), 8 пропущено (Docling, live, ClamAV). Сквозная цепочка в одном
+процессе `tests/stack.py`: backend → llm (поток событий) → models и mcp (uvicorn) → backend
+authz, включая Deep Agent и общий бюджет. ruff, mypy (134 файла), hadolint (10 Dockerfile),
+`docker compose config`; frontend: lint, typecheck, 22 Vitest, сборка, 8 сценариев Playwright.
+
+**[Проверить] на машине с Docker:** `docker compose up -d --build --wait` (14 сервисов,
+models-lb), `python scripts/check_stack.py`; перезапуск init-скрипта Postgres на старом томе;
+тесты Docling (`TEST_DOCLING_PYTHON`) и сквозной прогон трёх сценариев
+`tests/integration/test_three_scenarios.py`; настоящие модели и Langfuse.
+
+**Предложения к разделам 2 и 11:** заменить схему сервисов в разделе 2 на карту уровня 1
+(14 сервисов, JWT-матрица выше); вопрос — нужна ли отдельная база для usage, если llm
+масштабируется до нескольких серверов.

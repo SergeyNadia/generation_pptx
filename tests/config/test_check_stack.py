@@ -44,7 +44,7 @@ def test_balancer_checks_match_compose() -> None:
         balancer = url.split("//")[1].split(":")[0]
         assert networks_of(source) & networks_of(balancer), (source, balancer)
         assert COMPOSE["services"][balancer]["environment"]["LB_UPSTREAM_HOST"] == upstream
-    assert {u for _, _, u in check_stack.BALANCERS} == {"backend", "mcp", "llm"}
+    assert {u for _, _, u in check_stack.BALANCERS} == {"backend", "llm", "mcp", "models"}
 
 
 def test_scaled_services_match_compose() -> None:
@@ -55,7 +55,7 @@ def test_scaled_services_match_compose() -> None:
 @pytest.mark.parametrize("probe", check_stack.PROBES, ids=lambda p: p.label)
 def test_probe_expectation_matches_compose_networks(probe: Any) -> None:
     if (probe.host, probe.port) == check_stack.INTERNET:
-        has_egress = "egress" in networks_of(probe.source)
+        has_egress = bool({"egress", "models-egress"} & networks_of(probe.source))
         assert probe.expect_open == has_egress
     else:
         shared = networks_of(probe.source) & networks_of(probe.host)

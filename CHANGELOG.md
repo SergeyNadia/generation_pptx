@@ -5,44 +5,71 @@
 
 ## [Unreleased]
 
-Замечания преподавателя по архитектуре и падение CI во frontend.
+Архитектура по трём схемам (карта системы, сквозной путь запроса, внутренние конвейеры),
+замечания преподавателя по структуре и связям сервисов, падение CI во frontend.
 
 ### Изменено
-- Связи сервисов: frontend → backend (только он); backend/worker → mcp → llm. Все операции
-  с моделями, векторами, инструментами и Langfuse идут через mcp; llm принимает только mcp.
-- mcp — шлюз с централизованной проверкой прав: на каждую операцию спрашивает backend
-  (`POST /internal/authz/check`), кэширует решения, бюджет из ответа передаёт в llm.
-- Авторизация сервисов — JWT EdDSA (Ed25519): свой ключ у backend, worker и mcp, `aud`,
-  `scope`, контекст запуска в claims, срок 60 с. Общие bearer-токены
-  `LLM_SERVICE_TOKEN`/`MCP_SERVICE_TOKEN` удалены.
-- llm — отдельный сервис моделей: пулы деплойментов на роль (несколько моделей и ключей),
-  балансировка по наименее занятому с весами, пауза и переключение при 429/5xx/таймауте.
-- Ретривер Qdrant (индексация, гибридный поиск dense + BM25 + ColBERT) перенесён в mcp;
-  llm только считает векторы (`/v1/encode`).
-- Структура репозитория: код сервиса — в своей папке в корне (`frontend/`, `backend/`,
-  `mcp/`, `llm/`, а также `lb/`, `redis/`, `postgres/`, `qdrant/`, `seaweedfs/`), Dockerfile — в
-  `<сервис>/docker/Dockerfile`; `docker-compose.yml` переименован в `compose.yaml`.
+- Сервисы и связи (карта уровня 1): frontend → backend (только он); backend/worker → llm
+  (Core Engine) → models (все модели) и mcp (инструменты); mcp → backend за решением о доступе.
+  models и mcp принимают только llm, llm — только backend и worker, `/internal/authz/check` —
+  только mcp. mcp моделей не вызывает.
+- llm — Core Engine: LangGraph и Deep Agents, Quality Gate, чанкование, правка, промпты и
+  трейсы Langfuse, автоисправление промптов, оценка (судья, RAGAS, DeepEval). Код перенесён из
+  backend (`app/core/{graph,generation,agent,…}`, `app/eval`) в `llm/llm_engine`.
+- Задача: backend собирает `JobRequest` и вызывает llm `POST /v1/jobs` (JWT: owner_id, run_id,
+  job_id, бюджет); llm отвечает потоком NDJSON (этапы, итоги Quality Gate по документам,
+  result или error, heartbeat). id презентации и версий выдаёт backend детерминированно от
+  id задачи; ключи версий в итоге сверяются. Занятые слоты llm — 503 `busy`, задача
+  возвращается в очередь; повтор продолжает граф с чекпоинта.
+- Бюджет и учёт — в llm (база `llm`, `usage_log`): шлюз проверяет остаток до вызова и кладёт
+  его в JWT для models; models без состояния и отказывает при нулевом остатке. Deep Agent
+  ходит в models `/v1/chat/completions` с той же проверкой и учётом.
+- Чекпоинты LangGraph — в базе `checkpoints` у llm (роль `llm_user`); у backend доступа к ней нет.
+- Сервис llm прежней версии переименован в models (`models/models_service`).
+- mcp — инструменты: scan_file, parse_document, render_preview, check_pptx, build_pptx,
+  inspect_pptx, edit_pptx, find_image; Retriever index_chunks / search_chunks (векторы
+  приходят от llm, текст чанка — в payload Qdrant); сборка и правка `.pptx` перенесены из
+  backend в `mcp/mcp_service/decks`.
+- Чанки больше не хранятся в Postgres (миграция app `0004`): текст — в Qdrant, в базе app
+  остаётся связь slide_sources.
+- Права backend по действиям инструментов (`tool.*`, `rag.index`, `rag.search`, `eval.*`) и
+  сценарию задачи; бюджета в ответе нет.
+- Структура репозитория: код сервиса — в своей папке в корне (`frontend/`, `backend/`, `llm/`,
+  `models/`, `mcp/`, а также `lb/`, `redis/`, `postgres/`, `qdrant/`, `seaweedfs/`), Dockerfile —
+  в `<сервис>/docker/Dockerfile`; один `compose.yaml` (14 сервисов, 14 сетей).
+- Переменные: новые `LLM_JWT_PRIVATE_KEY`/`LLM_JWT_PUBLIC_KEY`, `MODELS_REPLICAS`,
+  `LLM_JOB_WORKERS`; `REDIS_LLM_PASSWORD` → `REDIS_MODELS_PASSWORD`,
+  `LLM_PREFETCH_DENSE_MODEL` → `MODELS_PREFETCH_DENSE_MODEL` (`make env` переносит значения).
 - Файлы и превью отдаёт backend (`/versions/{id}/file`, `/versions/{id}/previews/{n}`,
   ETag); SeaweedFS наружу не публикуется, подписанных ссылок больше нет.
+- mypy: битый импорт своего пакета — ошибка (`ignore_missing_imports` только для сторонних
+  пакетов без типов).
 
 ### Добавлено
 - Очередь задач Redis Streams и сервис worker (подтверждение после завершения, повторная
   выдача упавших, dead letter, 503 при переполнении).
-- Балансировщики nginx: api-lb, mcp-lb, llm-lb; реплики backend, worker, mcp, llm.
-- Кэширование в Redis: векторы запросов (llm), результаты поиска и решения о правах (mcp);
-  лимит попыток входа общий для всех реплик. ACL Redis на каждый сервис.
-- Langfuse как хранилище промптов и датасетов: backend берёт production-версию промпта
-  через mcp (с проверкой обязательных фрагментов и запасным встроенным текстом); метрики по
-  версиям промптов; автоисправление промптов через mcp (`propose_prompt_fix`,
-  `promote_prompt`, `make autofix`, шаг в ночной оценке).
+- Балансировщики nginx: api-lb, llm-lb, models-lb, mcp-lb; реплики backend, worker, llm,
+  models, mcp.
+- Кэширование в Redis: векторы (models), результаты поиска и решения о доступе (mcp); лимит
+  попыток входа общий для всех реплик. ACL Redis на каждый сервис.
+- Langfuse как хранилище промптов и датасетов: llm берёт production-версию промпта (с
+  проверкой обязательных фрагментов и запасным встроенным текстом); метрики по версиям
+  промптов; автоисправление промптов (`make autofix`, шаг в ночной оценке), кандидата
+  проверяет инструмент mcp `check_prompt`.
+- Инструмент mcp `put_eval_file` (только право eval): файлы кейсов оценки идут тем же путём,
+  что загрузки задачи.
 - `scripts/gen_service_keys.py` (`make env`): ключи Ed25519 и пароли в `.env`, дополнение
-  существующего `.env`.
+  существующего `.env`, перенос переименованных переменных.
 - Миграции под advisory-блокировкой Postgres (одновременный старт реплик).
+- Сквозные тесты цепочки в одном процессе (`tests/stack.py`): backend → llm → models и mcp →
+  backend.
 
 ### Исправлено
 - CI, задание frontend: e2e-backend Playwright не находил `uvicorn` — окружение
   синхронизируется пакетом `pptxgen-backend`, сервер запускается через
   `uv run --package pptxgen-backend`.
+- Повтор записи итога задачи с тем же id презентации в Postgres давал IntegrityError
+  вместо `AlreadyExistsError`.
 
 ## [0.1.0] - 2026-12-07
 

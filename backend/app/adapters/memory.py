@@ -1,34 +1,34 @@
-"""Фейки портов: MemoryRepository, MemoryFileStore, FakeModelClient.
+"""Фейки портов: MemoryRepository, MemoryFileStore, FakeLlmClient.
 
 Нужны для юнит-тестов, разработки frontend на моках и режима внедрения C. Поведение
 совпадает с настоящими реализациями — это проверяют контрактные тесты.
 """
 
 import base64
-import hashlib
 import io
-import json
-import math
 import re
 import threading
 import uuid
+import zipfile
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
+from xml.sax.saxutils import escape
 
-from pptxgen_contracts.fake_schema import Hints, instance
-from pptxgen_contracts.gateway_api import PromptOut
-from pptxgen_contracts.llm_api import (
-    ChatResponse,
-    DatasetItemIn,
-    IndexChunk,
-    ScoreItem,
-    SearchHit,
-    Usage,
-    UsageSummary,
+from pptxgen_contracts.engine_api import (
+    DocumentUpdate,
+    JobError,
+    JobEvent,
+    JobRequest,
+    JobResult,
+    ScanResult,
+    SlideSourceOut,
+    UsageOut,
+    VersionOut,
 )
-from pptxgen_contracts.parsed import ParsedElement, ParsedElements, elements_key
+from pptxgen_contracts.storage_keys import preview_key, version_key
 
 from app.adapters.s3_filestore import ObjectNotFoundError
 from app.core.keys import validate_key
@@ -36,10 +36,8 @@ from app.core.ports import (
     DOCUMENT_UPDATABLE,
     JOB_UPDATABLE,
     AlreadyExistsError,
-    ChunkRecord,
     DocumentRecord,
     JobRecord,
-    NewChunk,
     NewDocument,
     NewVersion,
     NotFoundError,
@@ -67,7 +65,6 @@ class MemoryRepository:
         self.users: dict[uuid.UUID, UserRecord] = {}
         self.jobs: dict[uuid.UUID, JobRecord] = {}
         self.documents: dict[uuid.UUID, DocumentRecord] = {}
-        self.chunks: dict[uuid.UUID, ChunkRecord] = {}
         self.slide_sources: dict[uuid.UUID, list[SlideSourceRecord]] = {}
         self.presentations: dict[uuid.UUID, PresentationRecord] = {}
         self.versions: dict[uuid.UUID, VersionRecord] = {}
@@ -185,10 +182,6 @@ class MemoryRepository:
         with self._lock:
             if self.get_version(owner_id, version_id) is None:
                 raise NotFoundError(version_id)
-            for item in sources:
-                chunk = self.chunks.get(item.chunk_id)
-                if chunk is None or chunk.owner_id != owner_id:
-                    raise NotFoundError(item.chunk_id)
             unique = {(s.slide_index, s.chunk_id): s for s in sources}
             self.slide_sources[version_id] = sorted(
                 unique.values(), key=lambda s: (s.slide_index, str(s.chunk_id))
@@ -200,65 +193,17 @@ class MemoryRepository:
         return list(self.slide_sources.get(version_id, []))
 
     # ── чанки
-    def replace_chunks(
-        self, owner_id: str, document_id: uuid.UUID, chunks: list[NewChunk]
-    ) -> list[ChunkRecord]:
-        with self._lock:
-            doc = self.documents.get(document_id)
-            if doc is None or doc.owner_id != owner_id:
-                raise NotFoundError(document_id)
-            if len({c.ordinal for c in chunks}) != len(chunks):
-                raise AlreadyExistsError("повтор ordinal в чанках документа")
-            wanted = {c.id for c in chunks}
-            for chunk_id in [k for k, v in self.chunks.items() if v.document_id == document_id]:
-                if chunk_id not in wanted:
-                    del self.chunks[chunk_id]
-            records = []
-            for chunk in chunks:
-                existing = self.chunks.get(chunk.id)
-                if existing is not None and existing.document_id != document_id:
-                    raise AlreadyExistsError(f"чанк {chunk.id} принадлежит другому документу")
-                record = ChunkRecord(
-                    id=chunk.id,
-                    owner_id=owner_id,
-                    document_id=document_id,
-                    job_id=doc.job_id,
-                    ordinal=chunk.ordinal,
-                    text=chunk.text,
-                    heading_path=list(chunk.heading_path),
-                    pages=list(chunk.pages),
-                    element_type=chunk.element_type,
-                    language=chunk.language,
-                    token_count=chunk.token_count,
-                    text_hash=chunk.text_hash,
-                    created_at=existing.created_at if existing else _now(),
-                )
-                self.chunks[chunk.id] = record
-                records.append(record)
-            return sorted(records, key=lambda r: r.ordinal)
-
-    def list_chunks(self, owner_id: str, job_id: uuid.UUID) -> list[ChunkRecord]:
-        own = [c for c in self.chunks.values() if c.owner_id == owner_id and c.job_id == job_id]
-        order = {d.id: d.created_at for d in self.documents.values()}
-        return sorted(
-            own,
-            key=lambda c: (order.get(c.document_id, c.created_at), str(c.document_id), c.ordinal),
-        )
-
-    def get_chunks(
-        self, owner_id: str, job_id: uuid.UUID, chunk_ids: list[uuid.UUID]
-    ) -> list[ChunkRecord]:
-        result = []
-        for chunk_id in chunk_ids:
-            chunk = self.chunks.get(chunk_id)
-            if chunk is not None and chunk.owner_id == owner_id and chunk.job_id == job_id:
-                result.append(chunk)
-        return result
 
     # ── презентации и версии
-    def create_presentation(self, owner_id: str, title: str) -> PresentationRecord:
+    def create_presentation(
+        self, owner_id: str, title: str, presentation_id: uuid.UUID | None = None
+    ) -> PresentationRecord:
         now = _now()
-        record = PresentationRecord(uuid.uuid4(), owner_id, title, None, now, now)
+        record = PresentationRecord(
+            presentation_id or uuid.uuid4(), owner_id, title, None, now, now
+        )
+        if record.id in self.presentations:
+            raise AlreadyExistsError(f"презентация {record.id} уже есть")
         self.presentations[record.id] = record
         return record
 
@@ -386,182 +331,189 @@ def eicar_bytes() -> bytes:
     return _EICAR
 
 
-_WORD = re.compile(r"[^\W_]+", re.UNICODE)
-_FAKE_DIM = 64
+# PNG 1×1 (белый пиксель) — превью фейка: браузер его показывает, CSP пропускает.
+_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+)
+_PPTX_MAIN = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+_SLIDES = re.compile(r"(\d{1,2})\s*слайд", re.IGNORECASE)
+_SLIDE_PART = re.compile(r"ppt/slides/slide(\d+)\.xml")
 
 
-def _stems(text: str) -> set[str]:
-    """Грубая «основа» для фейка: первые 5 букв слова (настоящий стемминг — в llm)."""
-    return {word[:5] for word in _WORD.findall(text.lower().replace("ё", "е")) if len(word) > 2}
+def minimal_pptx(titles: list[str]) -> bytes:
+    """Минимальный OOXML-пакет .pptx (проходит Security Gate): для тестов и e2e, без python-pptx."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/ppt/presentation.xml" ContentType="{_PPTX_MAIN}"/>'
+            "</Types>",
+        )
+        archive.writestr(
+            "ppt/presentation.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p='
+            '"http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        for number, title in enumerate(titles, start=1):
+            archive.writestr(
+                f"ppt/slides/slide{number}.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                f"<slide><title>{escape(title)}</title></slide>",
+            )
+    return buffer.getvalue()
 
 
-class FakeModelClient:
-    """Детерминированный ModelClient без сети: scan_file находит EICAR в файле по ключу,
-    поиск — пересечение «основ» слов в пределах owner_id и job_id."""
+class FakeLlmClient:
+    """Детерминированный llm без сети (тесты backend, e2e frontend, режим C без llm).
+
+    Антивирус находит EICAR в файле по ключу. Задача: генерация даёт .pptx из N слайдов
+    (N — из текста «на 5 слайдов», по умолчанию 3) и PNG по слайду в нужных ключах; сценарий 3
+    индексирует документы с текстом и отсеивает пустые; правка копирует источник (версия 1 при
+    правке загрузки) и создаёт новую версию. Маркер «#budget» в запросе — ошибка
+    budget_exceeded, «#fail» — ошибка internal_error.
+    """
 
     def __init__(self, files: Any) -> None:
         self.files = files
-        self.calls: list[tuple[str, str, dict[str, Any]]] = []
-        self.index: dict[tuple[str, str], dict[str, IndexChunk]] = {}
-        self.scored: list[tuple[str, str, float]] = []
-        self.datasets: dict[str, dict[str, DatasetItemIn]] = {}
-        self.prompts: dict[str, str] = {}  # «Langfuse»: имя промпта → текст production
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.failure: JobError | None = None  # принудительная ошибка следующих задач
 
-    def embed(self, ctx: RunContext, texts: list[str], mode: str = "document") -> list[list[float]]:
-        self.calls.append((ctx.step, "embed", {"count": len(texts), "mode": mode}))
-        vectors = []
-        for text in texts:
-            values = [0.0] * _FAKE_DIM
-            for stem in _stems(text) or {"∅"}:
-                digest = hashlib.blake2b(stem.encode(), digest_size=4).digest()
-                values[int.from_bytes(digest, "little") % _FAKE_DIM] += 1.0
-            norm = math.sqrt(sum(v * v for v in values)) or 1.0
-            vectors.append([v / norm for v in values])
-        return vectors
+    def scan(self, ctx: RunContext, key: str) -> ScanResult:
+        self.calls.append(("scan_file", {"key": key, "job_id": str(ctx.job_id)}))
+        if _EICAR in self.files.get(key):
+            return ScanResult(verdict="infected", signature="Eicar-Test-Signature", engine="fake")
+        return ScanResult(verdict="clean", engine="fake")
 
-    def scores(self, ctx: RunContext, items: list[ScoreItem]) -> int:
-        self.scored.extend((str(ctx.run_id), i.name, i.value) for i in items)
-        return len(items)
+    def run_job(self, ctx: RunContext, request: JobRequest) -> Iterator[JobEvent]:
+        self.calls.append(("run_job", {"ctx": ctx, "request": request}))
+        usage = UsageOut(calls=3, tokens_in=300, tokens_out=120, cost_usd=Decimal("0.0042"))
+        yield JobEvent(type="status", stage="plan")
+        error = self.failure or self._marker(request.request_text)
+        if error is not None:
+            yield JobEvent(type="error", error=error, usage=usage)
+            return
+        if request.scenario == "edit":
+            result = self._edit(ctx, request)
+        else:
+            documents = list(self._documents(request))
+            for update in documents:
+                yield JobEvent(type="document", document=update)
+            if request.scenario == "from_docs" and not any(
+                d.status == "indexed" for d in documents
+            ):
+                failure = JobError(code="no_usable_documents", message="нет пригодных документов")
+                yield JobEvent(type="error", error=failure, usage=usage)
+                return
+            result = self._generate(ctx, request, documents)
+        yield JobEvent(type="status", stage="render")
+        yield JobEvent(type="result", result=result, usage=usage)
 
-    def push_dataset(self, name: str, items: list[DatasetItemIn]) -> int:
-        self.datasets.setdefault(name, {}).update({i.id: i for i in items})
-        return len(items)
+    @staticmethod
+    def _marker(text: str) -> JobError | None:
+        if "#budget" in text:
+            return JobError(code="budget_exceeded", message="бюджет запуска 0.20 USD исчерпан")
+        if "#fail" in text:
+            return JobError(code="internal_error", message="внутренняя ошибка")
+        return None
 
-    def index_chunks(
-        self, ctx: RunContext, chunks: list[IndexChunk], *, replace_documents: bool = False
-    ) -> int:
-        self.calls.append(
-            (ctx.step, "index_chunks", {"count": len(chunks), "replace": replace_documents})
+    def _documents(self, request: JobRequest) -> Iterator[DocumentUpdate]:
+        for document in request.documents:
+            raw = self.files.get(document.upload_key).decode("utf-8", errors="ignore")
+            text = re.sub(r"<[^>]+>|%PDF-[\d.]+|stream|endstream|endobj|obj|%%EOF", " ", raw)
+            if len(text.split()) < 5:
+                yield DocumentUpdate(id=document.id, status="rejected", reject_reason="no_text")
+            else:
+                yield DocumentUpdate(id=document.id, status="indexed", language="ru")
+
+    def _publish(
+        self, ctx: RunContext, request: JobRequest, version_id: uuid.UUID, titles: list[str]
+    ) -> tuple[str, int]:
+        key = version_key(ctx.owner_id, request.presentation_id, version_id)
+        self.files.put(key, minimal_pptx(titles))
+        for number in range(1, len(titles) + 1):
+            self.files.put(preview_key(ctx.owner_id, version_id, number), _PNG, "image/png")
+        return key, len(titles)
+
+    def _generate(
+        self, ctx: RunContext, request: JobRequest, documents: list[DocumentUpdate]
+    ) -> JobResult:
+        found = _SLIDES.search(request.request_text)
+        count = max(1, min(int(found.group(1)) if found else 3, 20))
+        title = (request.request_text.strip().splitlines() or ["Презентация"])[0][:60]
+        titles = [title or "Презентация", *[f"Слайд {n}" for n in range(2, count + 1)]]
+        key, slides = self._publish(ctx, request, request.version_id, titles)
+        sources = []
+        if request.scenario == "from_docs":
+            indexed = [d.id for d in documents if d.status == "indexed"]
+            sources = [
+                SlideSourceOut(
+                    slide_index=n, chunk_id=uuid.uuid5(indexed[0], f"chunk:{n}"), score=0.9
+                )
+                for n in range(2, slides + 1)
+            ]
+        version = VersionOut(
+            id=request.version_id, file_key=key, slide_count=slides, preview_count=slides
         )
-        for chunk in chunks:
-            self.index.setdefault((ctx.owner_id, chunk.job_id), {})[chunk.chunk_id] = chunk
-        if replace_documents:
-            keep = {c.chunk_id for c in chunks}
-            documents = {(c.job_id, c.document_id) for c in chunks}
-            for job_id, document_id in documents:
-                points = self.index.get((ctx.owner_id, job_id), {})
-                for chunk_id in [
-                    k for k, v in points.items() if v.document_id == document_id and k not in keep
-                ]:
-                    del points[chunk_id]
-        return len(chunks)
-
-    def search_chunks(
-        self,
-        ctx: RunContext,
-        query: str,
-        job_id: str,
-        *,
-        top_k: int = 20,
-        strategy: str = "hybrid_colbert",
-    ) -> list[SearchHit]:
-        self.calls.append((ctx.step, "search_chunks", {"query": query, "strategy": strategy}))
-        wanted = _stems(query)
-        scored = []
-        for chunk in self.index.get((ctx.owner_id, job_id), {}).values():
-            overlap = len(wanted & _stems(chunk.text))
-            if overlap:
-                scored.append(SearchHit(chunk_id=chunk.chunk_id, score=overlap / len(wanted)))
-        scored.sort(key=lambda hit: (-hit.score, hit.chunk_id))
-        return scored[:top_k]
-
-    def call_tool(self, ctx: RunContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append((ctx.step, name, arguments))
-        if name == "scan_file":
-            data = self.files.get(arguments["key"])
-            if _EICAR in data:
-                return {"verdict": "infected", "signature": "Eicar-Test-Signature"}
-            return {"verdict": "clean", "signature": None}
-        if name == "parse_document":
-            return self._parse(arguments["key"], arguments["document_id"])
-        if name == "render_preview":
-            return self._render(arguments["key"])
-        raise NotImplementedError(f"инструмент {name} появится на следующих этапах")
-
-    def _render(self, key: str) -> dict[str, Any]:
-        """Фейковый рендер: по PNG на слайд (белый кадр с рамкой) в previews/<owner>/<версия>/."""
-        from PIL import Image, ImageDraw
-        from pptx import Presentation
-
-        parts = key.split("/")
-        owner, version = parts[1], parts[-1].rsplit(".", 1)[0]
-        count = len(Presentation(io.BytesIO(self.files.get(key))).slides)
-        keys = []
-        for number in range(1, count + 1):
-            image = Image.new("RGB", (320, 240), "white")
-            ImageDraw.Draw(image).rectangle((10, 10, 310, 230), outline="black")
-            buffer = io.BytesIO()
-            image.save(buffer, "PNG")
-            target = f"previews/{owner}/{version}/{number:03d}.png"
-            self.files.put(target, buffer.getvalue(), "image/png")
-            keys.append(target)
-        return {"keys": keys, "slides": count}
-
-    def _parse(self, key: str, document_id: str) -> dict[str, Any]:
-        """Фейковый разбор: текст файла без тегов, абзацы по пустым строкам — как элементы."""
-        owner = key.split("/")[1]
-        raw = self.files.get(key).decode("utf-8", errors="ignore")
-        text = raw.removeprefix("%PDF-1.7")
-        if key.endswith((".html", ".htm")):  # теги — только у HTML; в PDF «<» — это текст
-            text = re.sub(r"<[^>]+>", "\n", text)
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-        if not paragraphs:
-            return {"status": "rejected", "reason": "empty"}
-        elements = ParsedElements(
-            document_id=document_id,
-            elements=[
-                ParsedElement(type="text", text=p, headings=["Документ"]) for p in paragraphs
-            ],
-        )
-        target = elements_key(owner, document_id)
-        self.files.put(target, elements.model_dump_json().encode(), "application/json")
-        kind = key.rsplit(".", 1)[-1]
-        return {
-            "status": "ok",
-            "kind": kind,
-            "stats": {"text_chars": sum(len(p) for p in paragraphs)},
-            "parsed_key": f"parsed/{owner}/{document_id}.json",
-            "elements_key": target,
-        }
-
-    def chat(
-        self,
-        ctx: RunContext,
-        role: str,
-        messages: list[dict[str, Any]],
-        *,
-        response_schema: dict[str, Any] | None = None,
-        schema_name: str = "response",
-        tools: list[dict[str, Any]] | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        prompt: dict[str, Any] | None = None,
-    ) -> ChatResponse:
-        self.calls.append((ctx.step, f"chat:{role}", {"messages": messages, "prompt": prompt}))
-        if response_schema is None:
-            return ChatResponse(content=f"[fake:{role}]", model=f"fake/{role}", usage=Usage())
-        # как llm в режиме fake: минимальный валидный по схеме ответ, число слайдов — из запроса
-        request = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
-        content = json.dumps(instance(response_schema, Hints(request)), ensure_ascii=False)
-        return ChatResponse(content=content, model=f"fake/{role}", usage=Usage())
-
-    def get_prompt(self, ctx: RunContext, name: str) -> PromptOut | None:
-        """Промпты из «Langfuse» фейка: prompts[имя] = текст (тесты); иначе встроенные."""
-        text = self.prompts.get(name)
-        if text is None:
-            return None
-        return PromptOut(found=True, name=name, text=text, version=1, label="production")
-
-    def count_tokens(self, ctx: RunContext, role: str, texts: list[str]) -> list[int]:
-        return [max(1, len(text) // 3) if text else 0 for text in texts]
-
-    def usage(self, ctx: RunContext) -> UsageSummary:
-        return UsageSummary(
-            run_id=str(ctx.run_id), calls=0, tokens_in=0, tokens_out=0, cost_usd=Decimal(0)
+        return JobResult(
+            presentation_id=request.presentation_id,
+            title=titles[0],
+            versions=[version],
+            slide_sources=sources,
         )
 
-    def finish_run(self, ctx: RunContext) -> UsageSummary:
-        return self.usage(ctx)
+    def _source_titles(self, key: str | None) -> list[str]:
+        """Заголовки слайдов источника правки (заготовка OOXML или настоящий .pptx)."""
+        try:
+            data = self.files.get(key) if key else b""
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = [n for n in archive.namelist() if _SLIDE_PART.fullmatch(n)]
+                names.sort(key=lambda n: int(_SLIDE_PART.fullmatch(n).group(1)))  # type: ignore[union-attr]
+                return [
+                    re.sub(r"<[^>]+>", " ", archive.read(n).decode("utf-8", "ignore")).strip()[:60]
+                    or f"Слайд {i}"
+                    for i, n in enumerate(names, start=1)
+                ]
+        except (KeyError, LookupError, zipfile.BadZipFile, ValueError):
+            return ["Исходный слайд"] * 2
+
+    def _edit(self, ctx: RunContext, request: JobRequest) -> JobResult:
+        versions = []
+        parent = request.parent_version_id
+        titles = self._source_titles(request.source_key) or ["Исходный слайд"] * 2
+        hashes = [f"h{n}" for n in range(1, len(titles) + 1)]
+        if request.source_version_id is not None:  # правка загрузки: версия 1 — копия
+            key, slides = self._publish(ctx, request, request.source_version_id, titles)
+            versions.append(
+                VersionOut(
+                    id=request.source_version_id,
+                    file_key=key,
+                    slide_count=slides,
+                    slide_hashes=hashes,
+                    preview_count=0,
+                )
+            )
+            parent = request.source_version_id
+        key, slides = self._publish(ctx, request, request.version_id, titles)
+        operations = [{"op": "set_notes", "slide": 1, "notes": "Заметки (fake)"}]
+        versions.append(
+            VersionOut(
+                id=request.version_id,
+                file_key=key,
+                parent_version_id=parent,
+                operations=operations,
+                slide_count=slides,
+                slide_hashes=[f"{hashes[0]}x", *hashes[1:]],
+                preview_count=slides,
+            )
+        )
+        return JobResult(
+            presentation_id=request.presentation_id,
+            title=request.title or "Презентация",
+            versions=versions,
+        )
 
 
-__all__ = ["FakeModelClient", "MemoryFileStore", "MemoryRepository", "eicar_bytes"]
+__all__ = ["FakeLlmClient", "MemoryFileStore", "MemoryRepository", "eicar_bytes", "minimal_pptx"]

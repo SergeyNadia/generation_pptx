@@ -1,7 +1,7 @@
 [project]
 name = "pptxgen"
 version = "0.1.0"
-description = "pptxgen — генератор и редактор презентаций (монорепозиторий: семь сервисов, один compose, один .env)"
+description = "pptxgen — генератор и редактор презентаций (монорепозиторий: папка на сервис, один compose, один .env)"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = []
@@ -25,7 +25,7 @@ dev = [
 package = false
 
 [tool.uv.workspace]
-members = ["libs/contracts", "backend", "llm", "mcp"]
+members = ["libs/contracts", "backend", "llm", "models", "mcp"]
 
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]
@@ -34,12 +34,13 @@ testpaths = [
     "libs/contracts/tests",
     "backend/tests",
     "llm/tests",
+    "models/tests",
     "mcp/tests",
     "tests",
 ]
 addopts = "--import-mode=importlib -ra --strict-markers -m 'not live and not stack'"
-# Вспомогательные модули тестов: каталог атакующих файлов backend, эталонный набор поиска llm.
-pythonpath = ["backend/tests", "llm/tests", "mcp/tests", "tests"]
+# Вспомогательные модули тестов: каталог атакующих файлов, фейки сервисов, эталонный набор поиска.
+pythonpath = ["backend/tests", "llm/tests", "models/tests", "mcp/tests", "tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
@@ -89,5 +90,11 @@ quote-style = "double"
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-ignore_missing_imports = true
+ignore_missing_imports = false  # битый импорт своего пакета должен быть ошибкой
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# Сторонние пакеты без типов или ставящиеся не везде (Docling — в образе mcp, RAGAS и DeepEval —
+# в отдельном venv фреймворков оценки).
+module = ["deepeval.*", "docling.*", "docling_core.*", "pypdfium2.*", "ragas.*", "snowballstemmer.*"]
+ignore_missing_imports = true

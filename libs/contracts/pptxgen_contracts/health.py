@@ -13,6 +13,6 @@ class HealthResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: HealthStatus
-    service: Literal["backend", "llm", "mcp"]
+    service: Literal["backend", "llm", "models", "mcp"]
     version: str
     checks: dict[str, str] = Field(default_factory=dict)

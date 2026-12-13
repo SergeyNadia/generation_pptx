@@ -1,7 +1,7 @@
 [project]
 name = "pptxgen-mcp"
 version = "0.1.0"
-description = "pptxgen mcp: шлюз LLM-операций и инструментов (права, ретривер Qdrant, Langfuse, ClamAV, Docling, LibreOffice)"
+description = "pptxgen mcp: инструменты с проверкой доступа у backend (ClamAV, Docling, LibreOffice, python-pptx, банк картинок, Retriever Qdrant)"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pptxgen-contracts",
@@ -14,7 +14,8 @@ dependencies = [
     "pillow>=11",
     "httpx>=0.29",
     "redis>=6.0",
-    "langfuse>=5.3",
+    "python-pptx>=1.0.2",
+    "defusedxml>=0.7.1",
 ]
 
 [tool.uv]

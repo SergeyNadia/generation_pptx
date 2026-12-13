@@ -1,29 +1,22 @@
-"""Четыре порта ядра backend (раздел 3.7): ModelClient, Repository, FileStore, RunContext.
+"""Порты backend (раздел 3.7): Repository, FileStore, LlmClient, RunContext.
 
-Ядро зависит только от этих интерфейсов. Реализации лежат в app/adapters:
-- Repository: SqlRepository (Postgres) и MemoryRepository (фейк для тестов и режима C);
+backend зависит только от этих интерфейсов. Реализации лежат в app/adapters:
+- Repository: SqlRepository (Postgres, база app) и MemoryRepository (фейк для тестов и режима C);
 - FileStore: S3FileStore (SeaweedFS) и MemoryFileStore;
-- ModelClient: McpModelClient (шлюз mcp) и FakeModelClient.
+- LlmClient: HttpLlmClient (сервис llm, Core Engine) и FakeLlmClient.
 Одни и те же контрактные тесты проходят и фейк, и настоящую реализацию.
 
 Все методы Repository принимают owner_id и не видят чужих данных: get → None, update → NotFound.
 """
 
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
-from pptxgen_contracts.gateway_api import PromptOut
-from pptxgen_contracts.llm_api import (
-    ChatResponse,
-    DatasetItemIn,
-    IndexChunk,
-    ScoreItem,
-    SearchHit,
-    UsageSummary,
-)
+from pptxgen_contracts.engine_api import JobEvent, JobRequest, ScanResult
 
 # ---------------------------------------------------------------- ошибки
 
@@ -125,39 +118,6 @@ class NewDocument:
 
 
 @dataclass(frozen=True)
-class NewChunk:
-    """Чанк документа; id детерминирован (документ + порядковый номер + хэш текста):
-    повторная обработка того же документа даёт те же id в Postgres и в Qdrant."""
-
-    id: uuid.UUID
-    ordinal: int
-    text: str
-    heading_path: tuple[str, ...] = ()
-    pages: tuple[int, ...] = ()
-    element_type: str = "text"
-    language: str | None = None
-    token_count: int = 0
-    text_hash: str = ""
-
-
-@dataclass(frozen=True)
-class ChunkRecord:
-    id: uuid.UUID
-    owner_id: str
-    document_id: uuid.UUID
-    job_id: uuid.UUID
-    ordinal: int
-    text: str
-    heading_path: list[str]
-    pages: list[int]
-    element_type: str
-    language: str | None
-    token_count: int
-    text_hash: str
-    created_at: datetime
-
-
-@dataclass(frozen=True)
 class SlideSourceRecord:
     slide_index: int  # с 1
     chunk_id: uuid.UUID
@@ -200,7 +160,7 @@ DOCUMENT_UPDATABLE = frozenset({"status", "reject_reason", "parsed_key", "langua
 
 @dataclass(frozen=True)
 class RunContext:
-    """Контекст запуска: уходит в mcp в JWT с каждым вызовом (раздел 3.3, 4.1 п. 8)."""
+    """Контекст запуска: уходит в llm в JWT задачи (уровень 2: owner_id, run_id, job_id, бюджет)."""
 
     owner_id: str
     run_id: uuid.UUID
@@ -247,22 +207,9 @@ class Repository(Protocol):
         self, owner_id: str, version_id: uuid.UUID
     ) -> list[SlideSourceRecord]: ...
 
-    # ── чанки (тексты; векторы тех же id — в Qdrant)
-    def replace_chunks(
-        self, owner_id: str, document_id: uuid.UUID, chunks: list[NewChunk]
-    ) -> list[ChunkRecord]:
-        """Чанки документа становятся ровно такими: лишние удаляются, совпадающие по id
-        остаются, новые добавляются. Документ чужого владельца — NotFoundError."""
-        ...
-
-    def list_chunks(self, owner_id: str, job_id: uuid.UUID) -> list[ChunkRecord]: ...
-    def get_chunks(
-        self, owner_id: str, job_id: uuid.UUID, chunk_ids: list[uuid.UUID]
-    ) -> list[ChunkRecord]:
-        """Только свои чанки этой задачи; порядок — как в chunk_ids, отсутствующие пропущены."""
-        ...
-
-    def create_presentation(self, owner_id: str, title: str) -> PresentationRecord: ...
+    def create_presentation(
+        self, owner_id: str, title: str, presentation_id: uuid.UUID | None = None
+    ) -> PresentationRecord: ...
     def get_presentation(
         self, owner_id: str, presentation_id: uuid.UUID
     ) -> PresentationRecord | None: ...
@@ -289,74 +236,22 @@ class FileStore(Protocol):
     def delete(self, key: str) -> None: ...
 
 
-class BudgetExceededError(Exception):
-    """llm отказал: бюджет запуска исчерпан (задача завершается с ошибкой, раздел 4.7)."""
-
-
-class ModelServiceError(Exception):
-    """llm или провайдер недоступны либо вернули ошибку."""
+class LlmServiceError(Exception):
+    """llm недоступен или вернул ошибку (код — для причины в задаче)."""
 
     def __init__(self, code: str, message: str, status: int | None = None) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
+        self.message = message
         self.status = status
 
 
-class ModelClient(Protocol):
-    """Все обращения к моделям, инструментам, поиску, промптам и трейсам — через mcp
-    (замечания преподавателя, п. 2): backend → mcp → llm. Права на каждую операцию mcp
-    спрашивает у backend (/internal/authz/check), бюджет запуска передаёт в llm сам.
+class LlmClient(Protocol):
+    """backend → llm (карта уровня 1): антивирус загрузки и запуск задачи. JWT backend или
+    worker; контекст запуска (owner_id, run_id, job_id, бюджет) — в токене."""
 
-    Модель выбирается только по роли; base_url, модель и ключ знает llm.
-    """
+    def scan(self, ctx: RunContext, key: str) -> ScanResult: ...
 
-    def chat(
-        self,
-        ctx: RunContext,
-        role: str,
-        messages: list[dict[str, Any]],
-        *,
-        response_schema: dict[str, Any] | None = None,
-        schema_name: str = "response",
-        tools: list[dict[str, Any]] | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        prompt: dict[str, Any] | None = None,
-    ) -> ChatResponse: ...
-
-    def call_tool(
-        self, ctx: RunContext, name: str, arguments: dict[str, Any]
-    ) -> dict[str, Any]: ...
-
-    def count_tokens(self, ctx: RunContext, role: str, texts: list[str]) -> list[int]: ...
-
-    # Промпты из Langfuse (замечание п. 7): None — промпта нет, берётся встроенный текст.
-    def get_prompt(self, ctx: RunContext, name: str) -> PromptOut | None: ...
-
-    # Векторы и поиск: backend передаёт тексты, ретривер mcp считает векторы через llm и
-    # работает с Qdrant (замечание п. 8).
-    def embed(
-        self, ctx: RunContext, texts: list[str], mode: str = "document"
-    ) -> list[list[float]]: ...
-
-    def index_chunks(
-        self, ctx: RunContext, chunks: list[IndexChunk], *, replace_documents: bool = False
-    ) -> int: ...
-
-    def search_chunks(
-        self,
-        ctx: RunContext,
-        query: str,
-        job_id: str,
-        *,
-        top_k: int = 20,
-        strategy: str = "hybrid_colbert",
-    ) -> list[SearchHit]: ...
-
-    # Оценка (этап 11): оценки запуска и датасеты кейсов — в Langfuse через llm.
-    def scores(self, ctx: RunContext, items: list[ScoreItem]) -> int: ...
-    def push_dataset(self, name: str, items: list[DatasetItemIn]) -> int: ...
-
-    def usage(self, ctx: RunContext) -> UsageSummary: ...
-
-    def finish_run(self, ctx: RunContext) -> UsageSummary: ...
+    def run_job(self, ctx: RunContext, request: JobRequest) -> Iterator[JobEvent]:
+        """Поток событий задачи; последнее — result или error."""
+        ...

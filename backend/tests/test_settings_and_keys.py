@@ -5,7 +5,6 @@ from app.core import keys
 from app.db import models  # noqa: F401 — регистрирует таблицы
 from app.db.base import Base
 from app.settings import Settings
-from psycopg.conninfo import conninfo_to_dict
 from pydantic import SecretStr
 from sqlalchemy.engine import make_url
 
@@ -22,14 +21,6 @@ def test_db_url_escapes_password() -> None:
     assert parsed.drivername == "postgresql+psycopg"
 
 
-def test_checkpoints_conninfo_escapes_password() -> None:
-    settings = Settings(app_db_password=SecretStr(TRICKY_PASSWORD))
-    params = conninfo_to_dict(settings.checkpoints_conninfo())
-    assert params["password"] == TRICKY_PASSWORD
-    assert params["dbname"] == "checkpoints"
-    assert params["user"] == "app_user"
-
-
 def test_every_table_has_indexed_owner_id() -> None:
     assert set(Base.metadata.tables) == {
         "users",
@@ -37,8 +28,7 @@ def test_every_table_has_indexed_owner_id() -> None:
         "presentations",
         "presentation_versions",
         "documents",
-        "chunks",
-        "slide_sources",
+        "slide_sources",  # чанки — в Qdrant (Retriever mcp), здесь только связь со слайдом
     }
     for name, table in Base.metadata.tables.items():
         column = table.columns.get("owner_id")

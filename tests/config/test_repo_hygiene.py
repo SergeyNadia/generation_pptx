@@ -10,7 +10,7 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)(?:[:?-][^}]*)?\}")
 SERVICE_DIRS = [
-    "frontend", "backend", "mcp", "llm", "lb", "redis", "postgres", "qdrant", "seaweedfs",
+    "frontend", "backend", "llm", "models", "mcp", "lb", "redis", "postgres", "qdrant", "seaweedfs",
 ]  # fmt: skip
 PYTHON_SERVICES = ["backend", "llm", "mcp"]
 

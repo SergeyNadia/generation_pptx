@@ -121,7 +121,7 @@ jobs:
         run: |
           uv export --all-packages --frozen --no-hashes --no-emit-workspace --no-dev > /tmp/req-lock.txt
           grep -v -E "^(torch|torchvision)==" mcp/requirements-docling.txt > /tmp/req-docling.txt
-          for req in /tmp/req-lock.txt /tmp/req-docling.txt backend/requirements-eval.txt; do
+          for req in /tmp/req-lock.txt /tmp/req-docling.txt llm/requirements-eval.txt; do
             # PYSEC-2026-2447 (diskcache, исправления нет): только в venv оценки, кэш не доступен
             # извне — принятый риск, см. docs/security.md (LLM03)
             uvx "pip-audit==${PIP_AUDIT_VERSION}" -r "$req" --no-deps --disable-pip \

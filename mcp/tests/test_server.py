@@ -9,7 +9,7 @@ from pptxgen_contracts.vectors import COLBERT_VECTOR, DENSE_VECTOR, SPARSE_VECTO
 from qdrant_client import models as qm
 from starlette.testclient import TestClient
 
-TOKEN = auth("backend", "mcp", "alice", ("tools",), run_id="r1", job_id="j1")
+TOKEN = auth("llm", "mcp", "alice", ("tools",), run_id="r1", job_id="j1")
 MCP_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
@@ -27,9 +27,7 @@ INITIALIZE = {
 
 
 def offline_app(allowed_hosts: str = "testserver") -> TestClient:
-    settings = Settings(
-        trusted_service_keys=trusted("backend", "worker"), mcp_allowed_hosts=allowed_hosts
-    )
+    settings = Settings(trusted_service_keys=trusted("llm"), mcp_allowed_hosts=allowed_hosts)
     return TestClient(create_app(settings, run_startup=False))
 
 
@@ -55,8 +53,9 @@ def test_mcp_requires_token(client: TestClient) -> None:
     "headers",
     [
         auth("mcp", "mcp", "alice", ("tools",)),  # mcp не вызывает сам себя
-        auth("backend", "llm", "alice", ("tools",)),  # токен для другого сервиса
-        auth("backend", "mcp", "alice", ("llm",)),  # нет права tools
+        auth("llm", "models", "alice", ("tools",)),  # токен для другого сервиса
+        auth("llm", "mcp", "alice", ("models",)),  # нет права tools
+        auth("backend", "mcp", "alice", ("tools",)),  # backend не вызывает mcp
     ],
 )
 def test_mcp_rejects_wrong_issuer_audience_scope(
@@ -88,9 +87,21 @@ async def test_ping_tool_in_process() -> None:
     async with Client(build_server()) as mcp_client:
         tools = await mcp_client.list_tools()
         names = {tool.name for tool in tools.tools}
-        assert {"ping", "chat", "retrieve", "index_chunks", "get_prompt"} <= names
-        # сырые операции с Qdrant наружу не торчат: только через ретривер
-        assert not {"search_chunks", "delete_chunks"} & names
+        assert names == {
+            "ping",
+            "scan_file",
+            "parse_document",
+            "render_preview",
+            "check_pptx",
+            "build_pptx",
+            "inspect_pptx",
+            "edit_pptx",
+            "find_image",
+            "index_chunks",
+            "search_chunks",
+            "check_prompt",
+            "put_eval_file",
+        }  # моделей в mcp нет (схема 3.4): ни chat, ни промптов, ни векторов
         result = await mcp_client.call_tool("ping", {})
         assert result.content[0].text == "pong"  # type: ignore[union-attr]
 

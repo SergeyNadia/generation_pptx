@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from app.adapters.memory import FakeModelClient, MemoryFileStore, MemoryRepository
+from app.adapters.memory import FakeLlmClient, MemoryFileStore, MemoryRepository
 from app.api.deps import Container
 from app.core.ports import NewVersion
 from app.main import create_app
@@ -45,7 +45,7 @@ def make_api(**overrides: Any) -> Api:
     settings = Settings(env="test", jwt_secret=SecretStr(SECRET), **overrides)
     repo, files = MemoryRepository(), MemoryFileStore()
     # этап 2: задачи остаются queued; генерацию проверяют тесты этапа 7 (test_generation_api)
-    container = Container(settings, repo, files, FakeModelClient(files), autostart=False)
+    container = Container(settings, repo, files, FakeLlmClient(files), autostart=False)
     app = create_app(settings, run_startup=False, container=container)
     app.state.sse_poll_s = 0.02
     return Api(TestClient(app), container, repo, files)

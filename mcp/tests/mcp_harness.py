@@ -1,13 +1,12 @@
 """Вызов инструментов mcp в тестах по настоящему HTTP (ASGI) с JWT вызывающего.
 
-Инструменты mcp без токена не работают (замечание п. 2: доступ проверяется в mcp), поэтому
-тесты ходят так же, как backend: Streamable HTTP, Authorization: Bearer <JWT backend>.
-Права у backend подменяет `Authz` — он записывает вопросы и отвечает по правилу.
+Инструменты mcp без токена не работают, поэтому тесты ходят так же, как llm: Streamable HTTP,
+Authorization: Bearer <JWT llm>. Решение backend о доступе подменяет `Authz` — он записывает
+вопросы и отвечает по правилу.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import Decimal
 from typing import Any
 
 import httpx2
@@ -23,7 +22,7 @@ Rule = Callable[[AuthzRequest], AuthzDecision]
 
 
 def allow_all(request: AuthzRequest) -> AuthzDecision:
-    return AuthzDecision(allow=True, budget_usd=Decimal("1.00"), ttl_s=30)
+    return AuthzDecision(allow=True, ttl_s=30)
 
 
 @dataclass
@@ -39,7 +38,7 @@ class Authz:
 
 
 def settings() -> Settings:
-    return Settings(trusted_service_keys=trusted("backend", "worker"), mcp_allowed_hosts="mcp")
+    return Settings(trusted_service_keys=trusted("llm"), mcp_allowed_hosts="mcp")
 
 
 def ensure_access(state: ServiceState, authz: Authz | None = None) -> Authz:
@@ -51,7 +50,7 @@ def ensure_access(state: ServiceState, authz: Authz | None = None) -> Authz:
 
 
 def _owner_job(arguments: dict[str, Any]) -> tuple[str, str]:
-    key = str(arguments.get("key", ""))
+    key = str(arguments.get("key") or arguments.get("source_key") or "")
     parts = key.split("/")
     if len(parts) > 2 and parts[1] not in ("", "..", "."):
         return parts[1], parts[2] if parts[0] == "uploads" else "j"
@@ -67,7 +66,7 @@ async def call(
     job: str | None = None,
     run: str = "run-1",
     scope: tuple[str, ...] = ("tools",),
-    issuer: str = "backend",
+    issuer: str = "llm",
     headers: dict[str, str] | None = None,
 ) -> Any:
     """Вызов инструмента от имени владельца (по умолчанию — владелец из ключа файла)."""

@@ -1,10 +1,11 @@
-"""Этап 12: режим C (библиотека) — пример из examples/ работает и даёт настоящий .pptx."""
+"""Режим C (библиотека): пример из examples/ проходит Security Gate, роутер и запись итога
+задачи через порт LlmClient (фейк llm отдаёт заготовку OOXML с нужным числом слайдов)."""
 
 import importlib.util
 import io
+import re
+import zipfile
 from pathlib import Path
-
-from pptx import Presentation
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,4 +19,6 @@ def test_library_mode_example() -> None:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     data = module.make_presentation("host-user-1", "Сделай презентацию на 4 слайда про режим C")
-    assert len(Presentation(io.BytesIO(data)).slides) == 4
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        slides = [n for n in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+    assert len(slides) == 4

@@ -1,4 +1,7 @@
-"""Этап 2: контрактные тесты портов — одни и те же тесты для фейка и настоящей реализации.
+"""Контрактные тесты портов backend — одни и те же тесты для фейка и настоящей реализации.
+
+Чанков в базе app нет: текст и векторы чанков живут в Qdrant (Retriever mcp), backend хранит
+только связь «слайд версии → id чанка» (slide_sources) для показа источников.
 
 Параметр `sql` и `s3` требует настоящих Postgres и SeaweedFS (метка integration).
 """
@@ -16,11 +19,11 @@ from app.core.keys import InvalidKeyError
 from app.core.ports import (
     AlreadyExistsError,
     FileStore,
-    NewChunk,
     NewDocument,
     NewVersion,
     NotFoundError,
     Repository,
+    SlideSourceRecord,
 )
 from app.db import migrate
 from app.db.engine import make_engine
@@ -149,65 +152,23 @@ def test_documents(repo: Repository) -> None:
 # ---------------------------------------------------------------- Repository: чанки
 
 
-def chunk(doc_id: uuid.UUID, ordinal: int, text: str = "") -> NewChunk:
-    body = text or f"Чанк {ordinal}: выручка выросла"
-    return NewChunk(
-        id=uuid.uuid5(doc_id, f"{ordinal}:{body}"),
-        ordinal=ordinal,
-        text=body,
-        heading_path=("Отчёт", "Итоги"),
-        pages=(1, 2),
-        element_type="text",
-        language="ru",
-        token_count=12,
-        text_hash=f"{ordinal:064d}",
-    )
-
-
-def test_chunks_replace_list_get_and_isolation(repo: Repository) -> None:
-    job = repo.create_job(A, "x")
-    doc = repo.add_document(A, job.id, new_doc())
-    other = repo.add_document(A, job.id, new_doc("c" * 64))
-    first = [chunk(doc.id, n) for n in range(3)]
-    stored = repo.replace_chunks(A, doc.id, first)
-    assert [c.ordinal for c in stored] == [0, 1, 2]
-    assert stored[0].heading_path == ["Отчёт", "Итоги"]
-    assert stored[0].pages == [1, 2]
-    assert (stored[0].job_id, stored[0].owner_id) == (job.id, A)
-    repo.replace_chunks(A, other.id, [chunk(other.id, 0, "другой документ")])
-
-    assert [c.document_id for c in repo.list_chunks(A, job.id)] == [doc.id] * 3 + [other.id]
-    assert repo.list_chunks(B, job.id) == []
-    wanted = [first[2].id, uuid.uuid4(), first[0].id]
-    assert [c.id for c in repo.get_chunks(A, job.id, wanted)] == [first[2].id, first[0].id]
-    assert repo.get_chunks(B, job.id, wanted) == []
-    assert repo.get_chunks(A, uuid.uuid4(), wanted) == []
+def test_slide_sources_replace_dedupe_and_isolation(repo: Repository) -> None:
+    pres = repo.create_presentation(A, "Доклад")
+    version = repo.add_version(A, pres.id, NewVersion(file_key="versions/owner_a/p/1.pptx"))
+    chunk_a, chunk_b = uuid.uuid4(), uuid.uuid4()
+    sources = [
+        SlideSourceRecord(2, chunk_b, 0.5),
+        SlideSourceRecord(1, chunk_a, 0.9),
+        SlideSourceRecord(1, chunk_a, 0.8),  # повтор пары (слайд, чанк)
+    ]
+    repo.add_slide_sources(A, version.id, sources)
+    stored = repo.list_slide_sources(A, version.id)
+    assert [(s.slide_index, s.chunk_id) for s in stored] == [(1, chunk_a), (2, chunk_b)]
+    repo.add_slide_sources(A, version.id, [SlideSourceRecord(3, chunk_a, 0.1)])  # замена
+    assert [s.slide_index for s in repo.list_slide_sources(A, version.id)] == [3]
+    assert repo.list_slide_sources(B, version.id) == []
     with pytest.raises(NotFoundError):
-        repo.replace_chunks(B, doc.id, first)
-
-
-def test_chunks_replace_is_idempotent_and_drops_stale(repo: Repository) -> None:
-    job = repo.create_job(A, "x")
-    doc = repo.add_document(A, job.id, new_doc())
-    first = [chunk(doc.id, n) for n in range(4)]
-    repo.replace_chunks(A, doc.id, first)
-    repo.replace_chunks(A, doc.id, first)
-    assert len(repo.list_chunks(A, job.id)) == 4
-    # переобработка: чанк 1 изменился, чанка 3 больше нет
-    second = [first[0], chunk(doc.id, 1, "новый текст"), first[2]]
-    repo.replace_chunks(A, doc.id, second)
-    assert [c.id for c in repo.list_chunks(A, job.id)] == [c.id for c in second]
-    repo.replace_chunks(A, doc.id, [])
-    assert repo.list_chunks(A, job.id) == []
-
-
-def test_chunk_text_is_data_not_sql(repo: Repository) -> None:
-    job = repo.create_job(A, "x")
-    doc = repo.add_document(A, job.id, new_doc())
-    payload = '\'); DROP TABLE chunks; -- <chunk id="x">'
-    [stored] = repo.replace_chunks(A, doc.id, [chunk(doc.id, 0, payload)])
-    assert stored.text == payload
-    assert repo.list_chunks(A, job.id)[0].text == payload
+        repo.add_slide_sources(B, version.id, sources)
 
 
 # ---------------------------------------------------------------- Repository: версии
@@ -236,6 +197,24 @@ def test_versions_numbering_current_and_rollback(repo: Repository) -> None:
     assert [v.id for v in repo.list_versions(A, pres.id)] == [v1.id, v2.id]
     rolled = repo.set_current_version(A, pres.id, v1.id)
     assert rolled.current_version_id == v1.id
+
+
+def test_presentation_with_given_id_is_idempotent(repo: Repository) -> None:
+    """id презентации выдаёт backend от id задачи: повторная запись итога — та же строка."""
+    wanted = uuid.uuid4()
+    first = repo.create_presentation(A, "Доклад", presentation_id=wanted)
+    assert first.id == wanted
+    with pytest.raises(AlreadyExistsError):
+        repo.create_presentation(A, "Доклад", presentation_id=wanted)
+    with pytest.raises(AlreadyExistsError):  # чужой владелец не займёт тот же id
+        repo.create_presentation(B, "Чужой", presentation_id=wanted)
+    version_id = uuid.uuid4()
+    version = repo.add_version(
+        A,
+        wanted,
+        NewVersion(file_key=f"versions/owner_a/{wanted}/{version_id}.pptx", id=version_id),
+    )
+    assert version.id == version_id
 
 
 def test_versions_isolation(repo: Repository) -> None:

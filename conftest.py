@@ -18,7 +18,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import mcp
 import pytest
+
+# Тесты лежат в папках сервисов (mcp/tests, llm/tests …), и pytest в режиме importlib даёт
+# модулю имя «mcp.tests.test_x», подставляя пустой модуль «mcp». Он заслонил бы пакет MCP SDK
+# с тем же именем, поэтому настоящий пакет загружается раньше всех тестов.
+assert hasattr(mcp, "Client"), "импортирован не MCP SDK, а папка сервиса mcp/"
 
 REPO = Path(__file__).resolve().parent
 INIT_SCRIPT = REPO / "postgres/docker/initdb/00-init.sh"

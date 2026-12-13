@@ -5,11 +5,11 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
+from pptxgen_contracts.engine_api import REJECT_REASONS
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.jobs import question_for
 from app.core.ports import DocumentRecord, JobRecord, PresentationRecord, VersionRecord
-from app.core.quality import REASONS
 
 Login = Field(pattern=r"^[A-Za-z0-9_.@-]{3,64}$")
 Password = Field(min_length=8, max_length=128)
@@ -63,7 +63,7 @@ class DocumentOut(BaseModel):
             size_bytes=doc.size_bytes,
             status=doc.status,
             reject_reason=doc.reject_reason,
-            reject_message=REASONS.get(doc.reject_reason or "") if doc.reject_reason else None,
+            reject_message=REJECT_REASONS.get(doc.reject_reason) if doc.reject_reason else None,
             language=doc.language,
         )
 

@@ -1,4 +1,5 @@
-"""Этап 1, интеграция: Postgres (роли, миграции, чекпойнтер) и SeaweedFS (S3, подписи)."""
+"""Интеграция backend: Postgres (роли, миграции app, в т. ч. 0004 — чанки ушли в Qdrant)
+и SeaweedFS (S3). База checkpoints теперь у llm (роль llm_user), app_user к ней доступа нет."""
 
 import uuid
 from collections.abc import Iterator
@@ -29,7 +30,6 @@ APP_TABLES = {
     "presentations",
     "presentation_versions",
     "documents",
-    "chunks",
     "slide_sources",
 }
 
@@ -79,12 +79,12 @@ def test_init_script_is_idempotent(pg: Any, pg_init: Any) -> None:
     ("user", "dbname", "allowed"),
     [
         ("app_user", "app", True),
-        ("app_user", "checkpoints", True),
+        ("app_user", "checkpoints", False),  # чекпоинты графа ведёт llm
         ("app_user", "llm", False),
         ("app_user", "postgres", False),
         ("llm_user", "llm", True),
         ("llm_user", "app", False),
-        ("llm_user", "checkpoints", False),
+        ("llm_user", "checkpoints", True),
     ],
 )
 def test_database_access_matrix(pg: Any, user: str, dbname: str, allowed: bool) -> None:
@@ -139,19 +139,19 @@ def test_all_tables_have_owner_id_in_database(engine: Engine) -> None:
         assert columns["owner_id"]["nullable"] is False, table
 
 
-# ---------------------------------------------------------------- чекпойнтер LangGraph
-
-
-def test_checkpointer_tables_created_idempotently(pg: Any) -> None:
-    conninfo = settings_for(pg).checkpoints_conninfo()
-    migrate.setup_checkpointer(conninfo)
-    migrate.setup_checkpointer(conninfo)
-    with psycopg.connect(conninfo) as conn:
-        rows = conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
-        ).fetchall()
-    tables = {r[0] for r in rows}
-    assert {"checkpoints", "checkpoint_writes", "checkpoint_migrations"} <= tables
+def test_migration_0004_moves_chunks_out(engine: Engine) -> None:
+    """0004: таблицы chunks нет, slide_sources.chunk_id — просто id точки Qdrant (без FK);
+    откат возвращает таблицу chunks."""
+    migrate.upgrade(engine)
+    inspector = inspect(engine)
+    assert "chunks" not in inspector.get_table_names()
+    assert inspector.get_foreign_keys("slide_sources") == [
+        fk for fk in inspector.get_foreign_keys("slide_sources") if fk["referred_table"] != "chunks"
+    ]
+    migrate.downgrade(engine, "0003")
+    assert "chunks" in inspect(engine).get_table_names()
+    migrate.upgrade(engine)
+    assert "chunks" not in inspect(engine).get_table_names()
 
 
 # ---------------------------------------------------------------- S3 (SeaweedFS)
@@ -211,7 +211,7 @@ def test_backend_startup_prepares_everything(pg: Any, s3: Any) -> None:
     with TestClient(create_app(settings)) as client:
         response = client.get("/health")
     assert response.status_code == 200, response.text
-    assert response.json()["checks"] == {"postgres": "ok", "checkpoints": "ok", "s3": "ok"}
+    assert response.json()["checks"] == {"postgres": "ok", "s3": "ok"}
 
 
 def test_parallel_migrations_do_not_conflict(pg: Any) -> None:
@@ -225,7 +225,6 @@ def test_parallel_migrations_do_not_conflict(pg: Any) -> None:
         engine = make_engine(settings)
         try:
             migrate.upgrade(engine)
-            migrate.setup_checkpointer(settings.checkpoints_conninfo())
         except BaseException as error:
             errors.append(error)
         finally:

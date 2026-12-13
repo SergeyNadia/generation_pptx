@@ -1,10 +1,11 @@
 """Политика compose.yaml: сервисы, секреты, сети, порты, реплики и балансировщики.
 
-Тесты читают compose.yaml напрямую (без Docker) и проверяют ограничения раздела 2.4
-с поправками преподавателя от 07.12.2026: frontend связан только с backend (п. 1); все
-операции с LLM — через mcp (п. 2), mcp спрашивает права у backend (п. 3); межсервисные JWT —
-у каждого сервиса свой закрытый ключ (п. 4); очередь, балансировщики, кэш (п. 5); модели —
-отдельный сервис за балансировщиком (п. 6). Отдельный тест прогоняет `docker compose config`.
+Тесты читают compose.yaml напрямую (без Docker) и проверяют матрицу доступа карты системы
+(уровень 1): frontend связан только с backend; backend передаёт задачи в llm; llm вызывает
+модели через models и инструменты через mcp; mcp на каждую операцию спрашивает доступ у
+backend; Qdrant — только у mcp; ключи провайдеров — только у models; Langfuse — у llm.
+Межсервисные JWT — у каждого сервиса свой закрытый ключ. Отдельный тест прогоняет
+`docker compose config`.
 """
 
 import itertools
@@ -22,31 +23,32 @@ COMPOSE: dict[str, Any] = yaml.safe_load((REPO / "compose.yaml").read_text(encod
 SERVICES: dict[str, dict[str, Any]] = COMPOSE["services"]
 NETWORKS: dict[str, dict[str, Any]] = COMPOSE["networks"]
 
-APPLICATION = {"frontend", "backend", "worker", "mcp", "llm"}
+APPLICATION = {"frontend", "backend", "worker", "llm", "mcp", "models"}
 DATA = {"postgres", "redis", "qdrant", "seaweedfs"}
-BALANCERS = {"api-lb", "mcp-lb", "llm-lb"}
+BALANCERS = {"api-lb", "llm-lb", "mcp-lb", "models-lb"}
 EXPECTED_SERVICES = APPLICATION | DATA | BALANCERS
 VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)(?:[:?-][^}]*)?\}")
 
-# Кому разрешено получать каждый секрет из .env (разделы 2.4, 3.3, 6; замечание п. 4).
+# Кому разрешено получать каждый секрет из .env (разделы 2.4, 3.3, 6).
 SECRET_ALLOWED: dict[str, set[str]] = {
-    "OPENROUTER_API_KEY": {"llm"},
-    "ORCHESTRATOR_API_KEY": {"llm"},
-    "SLIDE_WRITER_API_KEY": {"llm"},
-    "EMBEDDINGS_API_KEY": {"llm"},
-    "JUDGE_API_KEY": {"llm"},
-    "LANGFUSE_PUBLIC_KEY": {"llm", "mcp"},  # трейсы генераций — llm; промпты и оценки — mcp
-    "LANGFUSE_SECRET_KEY": {"llm", "mcp"},
+    "OPENROUTER_API_KEY": {"models"},
+    "ORCHESTRATOR_API_KEY": {"models"},
+    "SLIDE_WRITER_API_KEY": {"models"},
+    "EMBEDDINGS_API_KEY": {"models"},
+    "JUDGE_API_KEY": {"models"},
+    "LANGFUSE_PUBLIC_KEY": {"llm"},  # Langfuse подключён к llm: трейсы, промпты, датасеты
+    "LANGFUSE_SECRET_KEY": {"llm"},
     "QDRANT_API_KEY": {"mcp", "qdrant"},
     "IMAGE_BANK_API_KEY": {"mcp"},
     # закрытый ключ сервиса — только у него самого
     "BACKEND_JWT_PRIVATE_KEY": {"backend"},
     "WORKER_JWT_PRIVATE_KEY": {"worker"},
+    "LLM_JWT_PRIVATE_KEY": {"llm"},
     "MCP_JWT_PRIVATE_KEY": {"mcp"},
     "JWT_SECRET": {"backend"},
     "SERVICE_ACCESS_KEY": {"backend"},
-    "S3_ACCESS_KEY": {"backend", "worker", "mcp", "seaweedfs"},
-    "S3_SECRET_KEY": {"backend", "worker", "mcp", "seaweedfs"},
+    "S3_ACCESS_KEY": {"backend", "mcp", "seaweedfs"},
+    "S3_SECRET_KEY": {"backend", "mcp", "seaweedfs"},
     "APP_DB_PASSWORD": {"backend", "worker", "postgres"},
     "LLM_DB_PASSWORD": {"llm", "postgres"},
     "POSTGRES_SUPERPASSWORD": {"postgres"},
@@ -54,13 +56,14 @@ SECRET_ALLOWED: dict[str, set[str]] = {
     "REDIS_BACKEND_PASSWORD": {"backend", "redis"},
     "REDIS_WORKER_PASSWORD": {"worker", "redis"},
     "REDIS_MCP_PASSWORD": {"mcp", "redis"},
-    "REDIS_LLM_PASSWORD": {"llm", "redis"},
+    "REDIS_MODELS_PASSWORD": {"models", "redis"},
 }
 # Кто чей открытый ключ знает: получатель — только ключи тех, кто к нему ходит.
 PUBLIC_KEYS: dict[str, set[str]] = {
-    "BACKEND_JWT_PUBLIC_KEY": {"mcp"},
-    "WORKER_JWT_PUBLIC_KEY": {"mcp"},
-    "MCP_JWT_PUBLIC_KEY": {"backend", "llm"},
+    "BACKEND_JWT_PUBLIC_KEY": {"llm"},
+    "WORKER_JWT_PUBLIC_KEY": {"llm"},
+    "LLM_JWT_PUBLIC_KEY": {"mcp", "models"},
+    "MCP_JWT_PUBLIC_KEY": {"backend"},
 }
 
 # Пары сервисов, которым разрешено оказаться в общей сети.
@@ -70,27 +73,29 @@ ALLOWED_PAIRS = {
         ("frontend", "api-lb"),
         ("frontend", "backend"),  # сеть front: frontend и api-lb, backend — его реплики
         ("api-lb", "backend"),
-        ("backend", "worker"),  # общие сети data, queue, tools, storage (друг к другу не ходят)
+        ("backend", "worker"),  # общие сети data, queue, jobs (друг к другу не ходят)
         ("backend", "postgres"),
         ("worker", "postgres"),
         ("backend", "redis"),
         ("worker", "redis"),
-        ("backend", "mcp-lb"),
-        ("worker", "mcp-lb"),
-        ("backend", "mcp"),  # mcp → backend: запрос прав (замечание п. 3)
-        ("worker", "mcp"),
-        ("mcp-lb", "mcp"),
-        ("backend", "seaweedfs"),
-        ("worker", "seaweedfs"),
-        ("mcp", "seaweedfs"),
-        ("mcp", "llm-lb"),
-        ("mcp", "llm"),  # сети models и cache
+        ("backend", "llm-lb"),
+        ("worker", "llm-lb"),
+        ("backend", "llm"),  # сеть jobs: llm-lb и реплики llm
+        ("worker", "llm"),
         ("llm-lb", "llm"),
+        ("backend", "mcp"),  # mcp → backend: запрос доступа (сеть authz)
+        ("backend", "seaweedfs"),
         ("llm", "postgres"),
-        ("mcp", "redis"),
-        ("llm", "redis"),
+        ("llm", "mcp-lb"),
+        ("llm", "mcp"),  # сети tools и egress
+        ("mcp-lb", "mcp"),
+        ("llm", "models-lb"),
+        ("llm", "models"),  # сеть models
+        ("models-lb", "models"),
+        ("mcp", "seaweedfs"),
         ("mcp", "qdrant"),
-        ("llm", "mcp"),
+        ("mcp", "redis"),
+        ("models", "redis"),
     ]
 }
 # Пары, без которых система не работает: связь обязана быть.
@@ -102,36 +107,43 @@ REQUIRED_PAIRS = {
         ("backend", "postgres"),
         ("backend", "seaweedfs"),
         ("backend", "redis"),
-        ("backend", "mcp-lb"),
+        ("backend", "llm-lb"),
         ("worker", "postgres"),
-        ("worker", "seaweedfs"),
         ("worker", "redis"),
-        ("worker", "mcp-lb"),
-        ("mcp-lb", "mcp"),
-        ("backend", "mcp"),
-        ("mcp", "llm-lb"),
+        ("worker", "llm-lb"),
         ("llm-lb", "llm"),
         ("llm", "postgres"),
+        ("llm", "mcp-lb"),
+        ("llm", "models-lb"),
+        ("mcp-lb", "mcp"),
+        ("models-lb", "models"),
+        ("backend", "mcp"),
         ("mcp", "qdrant"),
         ("mcp", "seaweedfs"),
         ("mcp", "redis"),
-        ("llm", "redis"),
+        ("models", "redis"),
     ]
 }
-# Связей, которых быть не должно (замечания п. 1, 2, 8).
+# Связей, которых быть не должно.
 FORBIDDEN_PAIRS = {
     frozenset(p)
     for p in [
         ("frontend", "seaweedfs"),  # браузер получает файлы от backend
-        ("frontend", "mcp"),
         ("frontend", "llm"),
-        ("backend", "llm"),  # backend — только через mcp
-        ("backend", "llm-lb"),
-        ("worker", "llm"),
-        ("worker", "llm-lb"),
-        ("backend", "qdrant"),  # Qdrant — только ретривер mcp
+        ("frontend", "mcp"),
+        ("frontend", "models"),
+        ("backend", "mcp-lb"),  # backend и worker — только через llm
+        ("backend", "models"),
+        ("worker", "mcp"),
+        ("worker", "models"),
+        ("worker", "seaweedfs"),
+        ("mcp", "models"),  # mcp модели не вызывает
+        ("mcp", "models-lb"),
+        ("backend", "qdrant"),  # Qdrant — только Retriever в mcp
         ("llm", "qdrant"),
-        ("llm", "seaweedfs"),
+        ("llm", "seaweedfs"),  # файлы — только через mcp
+        ("models", "postgres"),  # models без состояния
+        ("models", "qdrant"),
     ]
 }
 
@@ -189,12 +201,14 @@ def test_depends_on_waits_for_healthy() -> None:
     expected = {
         "frontend": {"api-lb"},
         "api-lb": {"backend"},
-        "backend": {"postgres", "seaweedfs", "redis", "mcp-lb"},
-        "worker": {"postgres", "seaweedfs", "redis", "mcp-lb"},
-        "mcp-lb": {"mcp"},
-        "mcp": {"qdrant", "seaweedfs", "redis", "llm-lb"},
+        "backend": {"postgres", "seaweedfs", "redis"},
+        "worker": {"postgres", "redis", "llm-lb"},
         "llm-lb": {"llm"},
-        "llm": {"postgres", "redis"},
+        "llm": {"postgres", "models-lb", "mcp-lb"},
+        "mcp-lb": {"mcp"},
+        "mcp": {"qdrant", "seaweedfs", "redis", "backend"},
+        "models-lb": {"models"},
+        "models": {"redis"},
     }
     for name, deps in expected.items():
         depends_on = SERVICES[name].get("depends_on") or {}
@@ -218,14 +232,26 @@ def test_service_gets_only_allowed_secrets(name: str) -> None:
 
 @pytest.mark.parametrize("name", ["backend", "worker"])
 def test_backend_and_worker_have_no_provider_keys_by_any_name(name: str) -> None:
-    forbidden = re.compile(r"OPENROUTER|LANGFUSE|QDRANT|IMAGE_BANK|_API_KEY$|LLM_URL")
+    forbidden = re.compile(r"OPENROUTER|LANGFUSE|QDRANT|IMAGE_BANK|_API_KEY$|MCP_URL|MODELS_URL")
     keys = set(env_mapping(SERVICES[name]))
     assert {k for k in keys if forbidden.search(k)} == set()
 
 
-def test_llm_has_no_qdrant_s3_or_mcp_access() -> None:
+def test_llm_has_no_qdrant_s3_or_provider_keys() -> None:
     keys = set(env_mapping(SERVICES["llm"]))
-    assert {k for k in keys if k.startswith(("QDRANT", "S3_", "MCP_", "BACKEND"))} == set()
+    banned = ("QDRANT", "S3_", "OPENROUTER", "APP_DB", "BACKEND_URL", "IMAGE_BANK")
+    assert {k for k in keys if k.startswith(banned) or k.endswith("_API_KEY")} == set()
+
+
+def test_models_is_stateless_and_has_only_provider_keys() -> None:
+    keys = set(env_mapping(SERVICES["models"]))
+    assert {k for k in keys if k.startswith(("QDRANT", "S3_", "PG_", "LANGFUSE", "MCP_"))} == set()
+    assert "SERVICE_JWT_PRIVATE_KEY" not in keys  # models никого не вызывает
+
+
+def test_mcp_does_not_call_models() -> None:
+    keys = set(env_mapping(SERVICES["mcp"]))
+    assert {k for k in keys if k.startswith(("MODELS", "LLM_", "LANGFUSE", "OPENROUTER"))} == set()
 
 
 @pytest.mark.parametrize("name", sorted(PUBLIC_KEYS))
@@ -235,7 +261,7 @@ def test_public_keys_only_where_verified(name: str) -> None:
 
 
 def test_each_caller_signs_with_its_own_key() -> None:
-    for service in ("backend", "worker", "mcp"):
+    for service in ("backend", "worker", "llm", "mcp"):
         env = env_mapping(SERVICES[service])
         assert env["SERVICE_JWT_PRIVATE_KEY"] == f"${{{service.upper()}_JWT_PRIVATE_KEY}}"
     assert env_mapping(SERVICES["worker"])["SERVICE_ID"] == "worker"
@@ -245,8 +271,10 @@ def test_each_caller_signs_with_its_own_key() -> None:
 def test_service_urls_go_through_balancers() -> None:
     assert env_mapping(SERVICES["frontend"])["BACKEND_INTERNAL_URL"] == "http://api-lb:8000"
     for name in ("backend", "worker"):
-        assert env_mapping(SERVICES[name])["MCP_URL"] == "http://mcp-lb:8100"
-    assert env_mapping(SERVICES["mcp"])["LLM_URL"] == "http://llm-lb:8200"
+        assert env_mapping(SERVICES[name])["LLM_URL"] == "http://llm-lb:8300"
+    llm = env_mapping(SERVICES["llm"])
+    assert llm["MODELS_URL"] == "http://models-lb:8200"
+    assert llm["MCP_URL"] == "http://mcp-lb:8100"
 
 
 def test_every_secret_is_used() -> None:
@@ -258,9 +286,10 @@ def test_every_secret_is_used() -> None:
 
 
 def test_internal_networks() -> None:
-    for net in set(NETWORKS) - {"front", "egress"}:
+    for net in set(NETWORKS) - {"front", "egress", "models-egress"}:
         assert NETWORKS[net].get("internal") is True, f"{net} должна быть internal"
     assert not NETWORKS["egress"].get("internal", False)
+    assert not NETWORKS["models-egress"].get("internal", False)
 
 
 def test_front_network_has_no_nat() -> None:
@@ -268,8 +297,9 @@ def test_front_network_has_no_nat() -> None:
     assert str(opts.get("com.docker.network.bridge.enable_ip_masquerade")).lower() == "false"
 
 
-def test_only_llm_and_mcp_have_egress() -> None:
+def test_only_llm_mcp_and_models_have_egress() -> None:
     assert members("egress") == {"llm", "mcp"}
+    assert members("models-egress") == {"models"}  # OpenRouter — только у models
 
 
 def test_qdrant_reachable_only_from_mcp() -> None:
@@ -289,7 +319,7 @@ def test_network_adjacency_matches_access_matrix() -> None:
 
 
 def test_frontend_reaches_only_backend_side() -> None:
-    """Замечание п. 1: у frontend одна сеть, и в ней только балансировщик и реплики backend."""
+    """У frontend одна сеть, и в ней только балансировщик и реплики backend."""
     assert networks_of("frontend") == {"front"}
     assert members("front") == {"frontend", "api-lb", "backend"}
 
@@ -304,10 +334,10 @@ def test_every_service_network_is_declared() -> None:
 
 def test_only_browser_facing_services_publish_ports() -> None:
     publishing = {name for name, svc in SERVICES.items() if svc.get("ports")}
-    assert publishing == {"frontend", "api-lb"}  # S3 наружу не опубликован (замечание п. 1)
+    assert publishing == {"frontend", "api-lb"}  # S3 наружу не опубликован
 
 
-# ---------------------------------------------------------------- масштабирование (п. 5–6)
+# ---------------------------------------------------------------- масштабирование
 
 
 @pytest.mark.parametrize(
@@ -315,8 +345,9 @@ def test_only_browser_facing_services_publish_ports() -> None:
     [
         ("backend", "BACKEND_REPLICAS"),
         ("worker", "WORKER_REPLICAS"),
-        ("mcp", "MCP_REPLICAS"),
         ("llm", "LLM_REPLICAS"),
+        ("mcp", "MCP_REPLICAS"),
+        ("models", "MODELS_REPLICAS"),
     ],
 )
 def test_scaled_services_have_replicas_and_no_fixed_ports(name: str, variable: str) -> None:
@@ -327,7 +358,8 @@ def test_scaled_services_have_replicas_and_no_fixed_ports(name: str, variable: s
 
 
 @pytest.mark.parametrize(
-    ("balancer", "upstream"), [("api-lb", "backend"), ("mcp-lb", "mcp"), ("llm-lb", "llm")]
+    ("balancer", "upstream"),
+    [("api-lb", "backend"), ("llm-lb", "llm"), ("mcp-lb", "mcp"), ("models-lb", "models")],
 )
 def test_balancers(balancer: str, upstream: str) -> None:
     env = env_mapping(SERVICES[balancer])
@@ -355,13 +387,14 @@ def test_redis_users_per_service() -> None:
         ("backend", "~q:*"),
         ("worker", "~q:*"),
         ("mcp", "~mcp:*"),
-        ("llm", "~llm:*"),
+        ("models", "~models:*"),
     ):
         line = next(x for x in entry.splitlines() if x.startswith(f"user {user} "))
         assert prefix in line
         assert "-@dangerous" in line
     assert "volatile-lru" in entry  # очередь без TTL не вытесняется кэшем
-    for name in ("backend", "worker", "mcp", "llm"):
+    assert "REDIS_URL" not in env_mapping(SERVICES["llm"])  # llm Redis не нужен
+    for name in ("backend", "worker", "mcp", "models"):
         url = env_mapping(SERVICES[name])["REDIS_URL"]
         assert url.startswith(f"redis://{name}:"), name
 

@@ -1,7 +1,8 @@
-"""index_chunks и search_chunks: запись и гибридный поиск в Qdrant (разделы 3.8, 5.2).
+"""index_chunks и search_chunks: запись и гибридный поиск в Qdrant (схемы 3.2a, 3.2c).
 
-Фильтр по owner_id и job_id строит сам инструмент: owner_id приходит из контекста запуска
-(llm подставляет его из RunInfo backend), а не из аргументов модели.
+Фильтр по owner_id и job_id строит сам инструмент: owner_id приходит из JWT llm, а не из
+аргументов. Текст чанка и его метаданные хранятся в payload точки: поиск сразу возвращает
+текст, отдельная таблица чанков не нужна.
 Основной поиск (hybrid_colbert) — один запрос Query API: dense top-K и sparse top-K → RRF →
 ColBERT MaxSim → top_k. Остальные стратегии нужны для сравнения на эталонном наборе.
 ColBERT-матрица приходит как float16 base64 (pptxgen_contracts.vectors.encode_matrix).
@@ -23,6 +24,7 @@ from qdrant_client import models as qm
 from mcp_service.qdrant_store import CollectionSpec
 
 MAX_POINTS = 500
+HIT_FIELDS = ["chunk_id", "document_id", "text", "source", "headings", "pages", "tokens"]
 
 
 class VectorError(ValueError):
@@ -81,6 +83,12 @@ async def index_chunks(
             "chunk_id": chunk_id,
             "ordinal": int(point.get("ordinal", 0)),
             "tokens": int(point.get("tokens", 0)),
+            "text": str(point.get("text", "")),
+            "source": str(point.get("source", "")),
+            "headings": [str(h) for h in point.get("headings", [])],
+            "pages": [int(n) for n in point.get("pages", [])],
+            "element_type": str(point.get("element_type", "text")),
+            "language": point.get("language"),
         }
         structs.append(
             qm.PointStruct(
@@ -144,7 +152,7 @@ async def search_chunks(
             using=branch.using,
             query_filter=scope,
             limit=limit,
-            with_payload=["chunk_id"],
+            with_payload=HIT_FIELDS,
         )
     elif strategy == "hybrid":
         result = await client.query_points(
@@ -153,7 +161,7 @@ async def search_chunks(
             query=qm.FusionQuery(fusion=qm.Fusion.RRF),
             query_filter=scope,
             limit=limit,
-            with_payload=["chunk_id"],
+            with_payload=HIT_FIELDS,
         )
     else:
         matrix = _colbert(colbert, spec.colbert_dim)
@@ -170,13 +178,22 @@ async def search_chunks(
             using=COLBERT_VECTOR,
             query_filter=scope,
             limit=limit,
-            with_payload=["chunk_id"],
+            with_payload=HIT_FIELDS,
         )
+    return {"results": [_hit(p) for p in result.points]}
+
+
+def _hit(point: Any) -> dict[str, Any]:
+    payload = point.payload or {}
     return {
-        "results": [
-            {"chunk_id": str(p.payload.get("chunk_id") if p.payload else p.id), "score": p.score}
-            for p in result.points
-        ]
+        "chunk_id": str(payload.get("chunk_id") or point.id),
+        "score": point.score,
+        "document_id": str(payload.get("document_id", "")),
+        "text": str(payload.get("text", "")),
+        "source": str(payload.get("source", "")),
+        "headings": list(payload.get("headings", [])),
+        "pages": list(payload.get("pages", [])),
+        "tokens": int(payload.get("tokens", 0)),
     }
 
 

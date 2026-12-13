@@ -11,6 +11,7 @@ PYPROJECTS = [
     "libs/contracts/pyproject.toml",
     "backend/pyproject.toml",
     "llm/pyproject.toml",
+    "models/pyproject.toml",
     "mcp/pyproject.toml",
 ]
 

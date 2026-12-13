@@ -1,13 +1,14 @@
 """Точка входа backend (FastAPI).
 
-Связи backend (замечания преподавателя): frontend → backend (через api-lb); backend → mcp
-(все операции с моделями и инструментами, JWT); mcp → backend /internal/authz/check (права);
-backend → Postgres, SeaweedFS, Redis (очередь задач, общий лимит входа). Задачи выполняет
-сервис worker (тот же образ, `python -m app.worker`), API только ставит их в очередь.
+Связи backend (карта уровня 1): frontend → backend (через api-lb); backend → llm (антивирус
+загрузки и запуск задачи, JWT backend/worker); mcp → backend /internal/authz/check (доступ
+к каждой операции mcp); backend → Postgres (база app), SeaweedFS (загрузки, выдача .pptx и PNG),
+Redis (очередь задач, общий лимит входа). Задачи передаёт в llm сервис worker (тот же образ,
+`python -m app.worker`), API только ставит их в очередь.
 
-При старте сервис сам готовит данные (раздел 7.1): миграции базы app, таблицы чекпойнтера
-LangGraph в базе checkpoints, бакет в SeaweedFS, группа потребителей очереди. /health
-проверяет зависимости и отвечает 503, если хоть одна недоступна.
+При старте сервис сам готовит данные (раздел 7.1): миграции базы app, бакет в SeaweedFS,
+группа потребителей очереди. /health проверяет зависимости и отвечает 503, если хоть одна
+недоступна.
 """
 
 import logging
@@ -15,7 +16,6 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,7 +33,7 @@ from sqlalchemy import Engine
 from starlette.concurrency import run_in_threadpool
 
 from app import __version__
-from app.adapters.mcp_client import McpModelClient
+from app.adapters.llm_client import HttpLlmClient
 from app.adapters.s3_filestore import S3FileStore
 from app.adapters.sql_repository import SqlRepository
 from app.api.deps import Container
@@ -41,15 +41,10 @@ from app.api.internal import router as internal_router
 from app.api.models import ErrorDetail, ErrorOut
 from app.api.routes import router
 from app.core.jobs import ConflictError, EmptyRequestError, TextTooLongError
-from app.core.ports import (
-    AlreadyExistsError,
-    BudgetExceededError,
-    ModelServiceError,
-    NotFoundError,
-)
+from app.core.ports import AlreadyExistsError, LlmServiceError, NotFoundError
 from app.core.queue import QueueFullError, RedisJobQueue
 from app.db.engine import make_engine, ping
-from app.db.migrate import ping_checkpoints, setup_checkpointer, upgrade
+from app.db.migrate import upgrade
 from app.security.gate import GateError
 from app.security.ratelimit import RedisRateLimiter
 from app.settings import Settings, get_settings
@@ -64,30 +59,7 @@ class Resources:
     engine: Engine | None = None
     filestore: S3FileStore | None = None
     checks: dict[str, HealthCheck] = field(default_factory=dict)
-    conninfo: str = ""
-    checkpointer: Any = None
-    pool: Any = None
     queue: RedisJobQueue | None = None
-
-
-def make_checkpointer(conninfo: str) -> tuple[Any, Any]:
-    """PostgresSaver на пуле соединений (задачи идут в нескольких потоках).
-
-    Параметры соединения — как в документации langgraph-checkpoint-postgres 3.x:
-    autocommit, prepare_threshold=0, dict_row. [Проверено] интеграционным тестом.
-    """
-    from langgraph.checkpoint.postgres import PostgresSaver
-    from psycopg.rows import dict_row
-    from psycopg_pool import ConnectionPool
-
-    pool: ConnectionPool[Any] = ConnectionPool(
-        conninfo,
-        min_size=1,
-        max_size=4,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
-        open=True,
-    )
-    return PostgresSaver(pool), pool
 
 
 def make_filestore(settings: Settings) -> S3FileStore:
@@ -101,13 +73,11 @@ def make_filestore(settings: Settings) -> S3FileStore:
 
 
 def startup(settings: Settings, attempts: int = 30, delay_s: float = 2.0) -> Resources:
-    """Миграции, чекпойнтер, бакет. Повторяет попытки, пока зависимости поднимаются."""
+    """Миграции, бакет, очередь. Повторяет попытки, пока зависимости поднимаются."""
     for attempt in range(1, attempts + 1):
         try:
             engine = make_engine(settings)
             upgrade(engine)
-            conninfo = settings.checkpoints_conninfo()
-            setup_checkpointer(conninfo)
             filestore = make_filestore(settings)
             filestore.ensure_bucket()
         except Exception as error:
@@ -116,8 +86,7 @@ def startup(settings: Settings, attempts: int = 30, delay_s: float = 2.0) -> Res
             log.warning("старт: попытка %s не удалась (%s), повтор", attempt, type(error).__name__)
             time.sleep(delay_s)
             continue
-        resources = _resources(engine, conninfo, filestore)
-        resources.checkpointer, resources.pool = make_checkpointer(conninfo)
+        resources = _resources(engine, filestore)
         redis_url = settings.redis_url.get_secret_value()
         if redis_url:
             resources.queue = make_queue(settings, redis_url)
@@ -127,13 +96,9 @@ def startup(settings: Settings, attempts: int = 30, delay_s: float = 2.0) -> Res
     raise RuntimeError("недостижимо")
 
 
-def _resources(engine: Engine, conninfo: str, filestore: S3FileStore) -> Resources:
-    checks: dict[str, HealthCheck] = {
-        "postgres": lambda: ping(engine),
-        "checkpoints": lambda: ping_checkpoints(conninfo),
-        "s3": filestore.ping,
-    }
-    return Resources(engine=engine, filestore=filestore, checks=checks, conninfo=conninfo)
+def _resources(engine: Engine, filestore: S3FileStore) -> Resources:
+    checks: dict[str, HealthCheck] = {"postgres": lambda: ping(engine), "s3": filestore.ping}
+    return Resources(engine=engine, filestore=filestore, checks=checks)
 
 
 def make_queue(settings: Settings, redis_url: str) -> RedisJobQueue:
@@ -145,11 +110,11 @@ def make_queue(settings: Settings, redis_url: str) -> RedisJobQueue:
     )
 
 
-def make_models(settings: Settings) -> McpModelClient:
+def make_llm(settings: Settings) -> HttpLlmClient:
     signer = ServiceTokenSigner(
         settings.service_id, settings.service_jwt_private_key.get_secret_value()
     )
-    return McpModelClient(settings.mcp_url, signer, settings.mcp_timeout_s)
+    return HttpLlmClient(settings.llm_url, signer, settings.llm_timeout_s)
 
 
 def production_container(settings: Settings, resources: Resources) -> Container:
@@ -164,8 +129,7 @@ def production_container(settings: Settings, resources: Resources) -> Container:
         settings,
         SqlRepository(resources.engine),
         resources.filestore,
-        make_models(settings),
-        checkpointer=resources.checkpointer,
+        make_llm(settings),
         background=resources.queue is None,
         queue=resources.queue,
         limiter=limiter,
@@ -212,14 +176,12 @@ def install_error_handlers(app: FastAPI) -> None:
     async def exists(_: Request, error: AlreadyExistsError) -> JSONResponse:
         return _error(409, "already_exists", str(error))
 
-    @app.exception_handler(BudgetExceededError)
-    async def budget(_: Request, error: BudgetExceededError) -> JSONResponse:
-        return _error(402, "budget_exceeded", str(error))
-
-    @app.exception_handler(ModelServiceError)
-    async def model_service(_: Request, error: ModelServiceError) -> JSONResponse:
-        log.warning("mcp: %s", error)
-        return _error(503, error.code, "сервис моделей недоступен, повторите позже")
+    @app.exception_handler(LlmServiceError)
+    async def llm_service(_: Request, error: LlmServiceError) -> JSONResponse:
+        log.warning("llm: %s", error)
+        if error.code == "forbidden":
+            return _error(403, "forbidden", "доступ к операции запрещён")
+        return _error(503, error.code, "сервис llm недоступен, повторите позже")
 
     @app.exception_handler(QueueFullError)
     async def queue_full(_: Request, error: QueueFullError) -> JSONResponse:
@@ -269,8 +231,9 @@ def create_app(
             shutdown = getattr(current.queue, "shutdown", None) if current else None
             if callable(shutdown):
                 shutdown()
-            if resources.pool is not None:
-                resources.pool.close()
+            close = getattr(current.llm, "close", None) if current else None
+            if callable(close) and resources.engine is not None:
+                close()
             if resources.engine is not None:
                 resources.engine.dispose()
 

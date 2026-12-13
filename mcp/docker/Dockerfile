@@ -15,6 +15,7 @@ COPY pyproject.toml uv.lock ./
 COPY libs/contracts/pyproject.toml libs/contracts/pyproject.toml
 COPY backend/pyproject.toml backend/pyproject.toml
 COPY llm/pyproject.toml llm/pyproject.toml
+COPY models/pyproject.toml models/pyproject.toml
 COPY mcp/pyproject.toml mcp/pyproject.toml
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-workspace --package pptxgen-mcp

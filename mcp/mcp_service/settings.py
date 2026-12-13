@@ -1,15 +1,15 @@
 """Настройки mcp-сервиса из окружения.
 
-mcp — шлюз всех операций с LLM и инструментов (замечания преподавателя, п. 2, 3, 7, 8):
-- принимает вызовы backend и worker (JWT, aud=mcp), права на каждую операцию спрашивает
+mcp — инструменты (карта уровня 1, блок 4):
+- принимает вызовы только от llm (JWT, aud=mcp), доступ к каждой операции спрашивает
   у backend (POST /internal/authz/check) и кэширует ответ;
-- вызывает модели в llm через балансировщик llm-lb (JWT, aud=llm);
-- ретривер и индексация Qdrant, антивирус, Docling, LibreOffice, банк картинок;
-- Langfuse: промпты, датасеты, оценки, метрики, автоисправление промптов.
+- scan_file (ClamAV), parse_document (Docling, OCR), render_preview (LibreOffice),
+  build_pptx, inspect_pptx, edit_pptx, check_pptx (python-pptx), find_image (банк картинок);
+- Retriever: индексация и поиск в Qdrant по векторам, которые прислал llm.
+Модели mcp не вызывает.
 """
 
 import sys
-from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
 
@@ -23,26 +23,21 @@ class Settings(BaseSettings):
     env: Literal["dev", "test", "prod"] = "dev"
 
     # ── JWT между сервисами (Ed25519) ──
-    # Закрытый ключ mcp: им подписаны вызовы llm и запросы прав у backend.
+    # Закрытый ключ mcp: им подписаны запросы прав у backend.
     service_jwt_private_key: SecretStr = SecretStr("")
-    # Кому можно вызывать /mcp и /v1: «backend:<ключ>,worker:<ключ>». Пусто — закрыто для всех.
+    # Кому можно вызывать /mcp: «llm:<ключ>». Пусто — закрыто для всех.
     trusted_service_keys: str = ""
     # Разрешённые заголовки Host (защита от DNS rebinding в транспорте MCP).
     mcp_allowed_hosts: str = "mcp:*,mcp-lb:*,localhost:*,127.0.0.1:*"
 
-    # ── backend: источник прав (замечание п. 3) ──
+    # ── backend: источник прав (схема 3.4) ──
     backend_url: str = "http://backend:8000"
     authz_timeout_s: float = 5.0
     authz_deny_ttl_s: int = 5  # отказ кэшируется коротко: выдали права — сразу видно
 
-    # ── llm: сервис моделей за балансировщиком ──
-    llm_url: str = "http://llm-lb:8200"
-    llm_timeout_s: float = 180.0
-
     # ── кэш (Redis, пользователь mcp, префикс mcp:). Пусто — кэш в памяти процесса ──
     redis_url: SecretStr = SecretStr("")
     retrieve_cache_ttl_s: int = 600
-    prompt_cache_ttl_s: int = 60
 
     # ── seaweedfs (S3): mcp читает и пишет файлы по ключу ──
     s3_endpoint: str = "http://seaweedfs:8333"
@@ -56,20 +51,15 @@ class Settings(BaseSettings):
     qdrant_prefer_grpc: bool = True
     qdrant_api_key: SecretStr = SecretStr("")
     qdrant_collection: str = "chunks"
-    # Размерности векторов; должны совпадать с моделями в llm (раздел 5.2).
+    # Размерности векторов; должны совпадать с моделями в models (раздел 5.2).
     dense_dim: int = 1024
     colbert_dim: int = 128
-    index_batch: int = 32  # чанков в одном запросе векторов к llm и одной записи в Qdrant
 
-    # ── langfuse cloud: промпты, датасеты, оценки, метрики, автоисправление ──
-    langfuse_host: str = "https://cloud.langfuse.com"
-    langfuse_public_key: SecretStr = SecretStr("")
-    langfuse_secret_key: SecretStr = SecretStr("")
-    # Автоисправление промптов: кандидат переходит в production, если средняя оценка выросла
-    # не меньше чем на min_gain и ни одна метрика не упала больше чем на max_drop.
-    autofix_min_gain: float = 0.02
-    autofix_max_drop: float = 0.05
-    autofix_budget_usd: Decimal = Decimal("0.50")
+    # ── сборка и правка .pptx (python-pptx) ──
+    max_slides: int = 20
+    # Домены, на которые можно ставить ссылки в .pptx; остальные ссылки удаляются.
+    allowed_link_hosts: str = ""
+    pptx_template: str = ""  # свой шаблон .pptx; пусто — встроенный
 
     # ── инструменты ──
     tool_timeout_s: float = 120.0
@@ -85,6 +75,12 @@ class Settings(BaseSettings):
     image_bank_api_key: SecretStr = SecretStr("")
     image_bank_api_url: str = ""
     image_bank_allowed_hosts: str = "api.unsplash.com,images.unsplash.com"
+
+    @property
+    def link_hosts(self) -> frozenset[str]:
+        return frozenset(
+            h.strip().lower().rstrip(".") for h in self.allowed_link_hosts.split(",") if h.strip()
+        )
 
     @property
     def allowed_hosts(self) -> list[str]:

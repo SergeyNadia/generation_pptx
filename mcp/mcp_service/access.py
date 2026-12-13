@@ -1,14 +1,13 @@
-"""Проверка доступа к операциям с LLM и инструментам — в одном месте, в mcp (замечание п. 2).
+"""Проверка доступа к каждой операции mcp (схема 3.4): mcp не решает сам, а спрашивает backend.
 
-Порядок для каждого вызова инструмента или шлюза:
-1. JWT вызывающего (backend или worker) уже проверен middleware: подпись Ed25519, aud=mcp,
-   срок, право `tools`. Отсюда владелец (sub), run_id, job_id и шаг (ctx).
+Порядок для каждого вызова инструмента:
+1. JWT вызывающего уже проверен middleware: подпись Ed25519, aud=mcp, срок, право `tools`.
+   Вызывать mcp может только llm. Отсюда владелец (sub), run_id, job_id и шаг (ctx).
 2. Локальные проверки без сети: ключи файлов только своего владельца и нужного раздела
-   хранилища (uploads/, versions/), job_id в ключе совпадает с задачей запуска.
-3. Запрос прав у backend (замечание п. 3): POST /internal/authz/check с JWT mcp → backend
-   отвечает allow/deny, бюджет запуска и срок жизни ответа. Ответ кэшируется (п. 5):
-   разрешение — на ttl_s из ответа, отказ — коротко (AUTHZ_DENY_TTL_S).
-4. Бюджет из ответа backend уходит в llm внутри JWT mcp → llm.
+   хранилища (uploads/, versions/, images/), job_id в ключе загрузки совпадает с задачей.
+3. Решение есть в кэше? allow — выполняем. Нет — запрос к backend: POST /internal/authz/check
+   с JWT mcp → backend отвечает allow/deny и срок жизни ответа. Кэш: allow — на ttl_s из
+   ответа, deny — коротко (AUTHZ_DENY_TTL_S).
 
 Backend недоступен — отказ (fail closed), а не «пропустить».
 """
@@ -18,7 +17,6 @@ import json
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Any, Protocol
 
 import httpx
@@ -33,7 +31,6 @@ from pptxgen_contracts.gateway_api import (
     AuthzDecision,
     AuthzRequest,
 )
-from pptxgen_contracts.llm_api import RunInfo
 from pptxgen_contracts.service_auth import SERVICE_CLAIMS_KEY
 from pptxgen_contracts.storage_keys import InvalidKeyError, validate_key
 
@@ -41,7 +38,7 @@ log = logging.getLogger("pptxgen.mcp.access")
 
 
 class AccessDeniedError(Exception):
-    """Нет прав на операцию: инструмент вернёт is_error, шлюз — 403."""
+    """Нет прав на операцию: инструмент вернёт is_error с кодом forbidden."""
 
     code = "forbidden"
 
@@ -72,13 +69,6 @@ class Caller:
     @property
     def is_eval(self) -> bool:
         return SCOPE_EVAL in self.scope
-
-    def run(self, budget_usd: Decimal) -> RunInfo:
-        if not self.run_id:
-            raise AccessDeniedError("в токене нет run_id: операция с моделью вне запуска")
-        return RunInfo(
-            run_id=self.run_id, owner_id=self.owner_id, budget_usd=budget_usd, step=self.step
-        )
 
 
 def caller_from_context(ctx: Context | None, required_scope: str = SCOPE_TOOLS) -> Caller:

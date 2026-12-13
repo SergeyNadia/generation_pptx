@@ -1,11 +1,11 @@
-"""Этап 2, критерий готовности: загрузка проходит Gate и сохраняется в SeaweedFS,
-задача и документы — в Postgres; роутер отвечает без моделей. Настоящие Postgres и S3."""
+"""Загрузка проходит Security Gate и сохраняется в SeaweedFS, задача и документы — в Postgres;
+роутер отвечает без моделей. Настоящие Postgres и S3, антивирус — llm-фейк (EICAR)."""
 
 import uuid
 from typing import Any
 
 import pytest
-from app.adapters.memory import FakeModelClient
+from app.adapters.memory import FakeLlmClient
 from app.main import create_app, make_filestore
 from app.settings import Settings
 from attack_files import docx_bytes, eicar_pdf, macro_pptx, pptx_bytes
@@ -33,7 +33,7 @@ def client(pg: Any, s3: Any) -> Any:
     with TestClient(create_app(settings)) as test_client:
         # Антивирус здесь — фейк (EICAR): цепочка через mcp проверяется отдельно.
         container = test_client.app.state.container  # type: ignore[attr-defined]
-        container.models = FakeModelClient(container.files)
+        container.llm = FakeLlmClient(container.files)
         test_client.settings = settings  # type: ignore[attr-defined]
         yield test_client
 
@@ -55,7 +55,9 @@ def test_upload_is_stored_in_seaweedfs_and_postgres(client: TestClient) -> None:
 
     detail = client.get(f"/jobs/{body['id']}", headers=user).json()
     [document] = detail["documents"]
-    assert (document["filename"], document["status"]) == ("Отчёт.docx", "clean")
+    assert document["filename"] == "Отчёт.docx"
+    # clean после антивируса; если задача уже прошла через llm-фейк — indexed
+    assert document["status"] in {"clean", "indexed"}
 
     store = make_filestore(client.settings)  # type: ignore[attr-defined]
     repo_docs = client.app.state.container.repo.list_documents  # type: ignore[attr-defined]

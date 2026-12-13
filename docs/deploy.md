@@ -1,14 +1,15 @@
 # Внедрение pptxgen: режимы A, B, C
 
 Раздел 10.3 контекста. Во всех режимах выход — `.pptx` и PNG-превью; ключи провайдеров
-моделей знает только сервис llm (в режиме C — ваш ModelClient). Все операции с моделями
-идут backend → mcp → llm: mcp проверяет права у backend, llm принимает только mcp.
+моделей знает только сервис models. backend запускает задачу в llm (Core Engine), llm
+вызывает models (модели и векторы) и mcp (инструменты); mcp спрашивает у backend, разрешено ли
+действие. models и mcp принимают только llm.
 
 | Режим | Что получает проект | Когда выбирать |
 |---|---|---|
 | **A** | Отдельное приложение: UI, API, ядро и хранилища в одном Compose | Нужен готовый сервис «как есть» |
 | **B** (рекомендуется) | REST API рядом с вашим проектом: ключ сервиса + `owner_id` ваших пользователей | Своё приложение, свой UI и свои пользователи |
-| **C** | Библиотека: ядро `app.core` с вашими адаптерами четырёх портов | Нет отдельных контейнеров, всё в процессе вашего Python-сервиса |
+| **C** | Библиотека: `app.core` backend с вашими адаптерами портов; задачи — в сервис llm | Свой Python-сервис вместо backend pptxgen |
 
 ## Перед любым режимом: `.env`
 
@@ -19,15 +20,20 @@ uv run --package pptxgen-contracts python scripts/gen_service_keys.py   # или
 Скрипт создаёт `.env` из `.env.example`: случайные значения вместо всех `change-me`
 (`JWT_SECRET`, `QDRANT_API_KEY`, `S3_*`, пароли Postgres и Redis) и пары ключей Ed25519 для
 JWT между сервисами — `BACKEND_JWT_PRIVATE_KEY`, `WORKER_JWT_PRIVATE_KEY`,
-`MCP_JWT_PRIVATE_KEY` и их открытые ключи `*_JWT_PUBLIC_KEY`. Если `.env` уже есть, скрипт
-только дописывает недостающее и комментирует устаревшие переменные; ваши значения не
-трогает. Закрытый ключ получает только его сервис, открытые — те, кто проверяет подпись:
+`LLM_JWT_PRIVATE_KEY`, `MCP_JWT_PRIVATE_KEY` и их открытые ключи `*_JWT_PUBLIC_KEY`. Если
+`.env` уже есть, скрипт дописывает недостающее, переносит значения переименованных переменных
+и комментирует устаревшие; ваши значения не трогает. Закрытый ключ получает только его
+сервис, открытые — те, кто проверяет подпись:
 
 | Кто вызывает | Кого | Ключ подписи | Кто проверяет |
 |---|---|---|---|
-| backend, worker | mcp (`/mcp`, `/v1`) | `BACKEND_/WORKER_JWT_PRIVATE_KEY` | mcp по `BACKEND_/WORKER_JWT_PUBLIC_KEY` |
-| mcp | backend (`/internal/authz/check`) | `MCP_JWT_PRIVATE_KEY` | backend и worker по `MCP_JWT_PUBLIC_KEY` |
-| mcp | llm (`/v1`) | `MCP_JWT_PRIVATE_KEY` | llm по `MCP_JWT_PUBLIC_KEY` |
+| backend, worker | llm (`/v1/jobs`, `/v1/tools/scan_file`) | `BACKEND_/WORKER_JWT_PRIVATE_KEY` | llm по `BACKEND_/WORKER_JWT_PUBLIC_KEY` |
+| llm | models (`/v1`) | `LLM_JWT_PRIVATE_KEY` | models по `LLM_JWT_PUBLIC_KEY` |
+| llm | mcp (`/mcp`) | `LLM_JWT_PRIVATE_KEY` | mcp по `LLM_JWT_PUBLIC_KEY` |
+| mcp | backend (`/internal/authz/check`) | `MCP_JWT_PRIVATE_KEY` | backend по `MCP_JWT_PUBLIC_KEY` |
+
+В токене llm → models — остаток бюджета запуска: llm считает его по своей базе (`usage_log`),
+models отказывает, если остаток не больше нуля.
 
 Смена ключа: удалите строки пары из `.env`, запустите скрипт ещё раз и
 `docker compose up -d` (токены живут 60 с, старые перестают приниматься сразу).
@@ -37,7 +43,7 @@ JWT между сервисами — `BACKEND_JWT_PRIVATE_KEY`, `WORKER_JWT_PRI
 `JUDGE_MODEL` (другого семейства). Трейсы — `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`.
 
 Несколько деплойментов одной роли (несколько моделей или ключей) — списки через запятую в
-`<РОЛЬ>_MODEL`, `<РОЛЬ>_BASE_URL`, `<РОЛЬ>_API_KEY` и доли `<РОЛЬ>_WEIGHTS`: llm распределяет
+`<РОЛЬ>_MODEL`, `<РОЛЬ>_BASE_URL`, `<РОЛЬ>_API_KEY` и доли `<РОЛЬ>_WEIGHTS`: models распределяет
 запросы по наименее занятому, при 429/5xx/таймауте ставит деплоймент на паузу
 (`DEPLOYMENT_COOLDOWN_S`) и повторяет на следующем.
 
@@ -46,11 +52,13 @@ JWT между сервисами — `BACKEND_JWT_PRIVATE_KEY`, `WORKER_JWT_PRI
 перед api-lb/frontend. S3 наружу не публикуется: `.pptx` и PNG отдаёт backend
 (`/versions/{id}/file`, `/versions/{id}/previews/{n}`).
 
-Масштаб: `BACKEND_REPLICAS`, `WORKER_REPLICAS`, `MCP_REPLICAS`, `LLM_REPLICAS` в `.env`.
-Балансировщики (api-lb, mcp-lb, llm-lb) находят реплики через DNS Docker (`resolve`), так что
-`docker compose up -d --scale llm=4` не требует правки конфигов. Очередь задач — Redis
-Streams (`QUEUE_MAX_LENGTH`, `JOB_VISIBILITY_S`, `JOB_MAX_DELIVERIES`); одновременных задач —
-`JOB_WORKERS` на реплику worker.
+Масштаб: `BACKEND_REPLICAS`, `WORKER_REPLICAS`, `LLM_REPLICAS`, `MODELS_REPLICAS`,
+`MCP_REPLICAS` в `.env`. Балансировщики (api-lb, llm-lb, models-lb, mcp-lb) находят реплики
+через DNS Docker (`resolve`), так что `docker compose up -d --scale models=4` не требует правки
+конфигов. Очередь задач — Redis Streams (`QUEUE_MAX_LENGTH`, `JOB_VISIBILITY_S`,
+`JOB_MAX_DELIVERIES`); одновременных задач — `JOB_WORKERS` на реплику worker и
+`LLM_JOB_WORKERS` на реплику llm. Все слоты llm заняты — llm отвечает 503 `busy`, worker
+возвращает задачу в очередь; повтор той же задачи продолжает граф с чекпоинта.
 
 ## Режим A · отдельное приложение
 
@@ -116,15 +124,15 @@ pptxgen его и не пропускает — заголовки фильтр�
 
 ## Режим C · библиотека
 
-Ядро — пакет `pptxgen-backend` (`app.core`) и контракты `pptxgen-contracts`. Нужны
-реализации четырёх портов (`app/core/ports.py`):
+Пакет `pptxgen-backend` (`app.core`: Security Gate, роутер, запуск задач и запись итога) и
+контракты `pptxgen-contracts`. Нужны реализации портов (`app/core/ports.py`):
 
 | Порт | Встроенные реализации | Ваш вариант |
 |---|---|---|
 | `Repository` | `SqlRepository` (Postgres), `MemoryRepository` | своя БД; корректность — контрактные тесты `backend/tests/contracts` |
 | `FileStore` | `S3FileStore`, `MemoryFileStore` | своё хранилище; ключи строит ядро (`app/core/keys.py`) |
-| `ModelClient` | `McpModelClient` (к шлюзу mcp по JWT), `FakeModelClient` | обычно `McpModelClient`: права проверяет mcp у вашего backend, ключи остаются в llm, бюджет и учёт — там же |
-| `RunContext` | — | создаётся ядром на задачу (owner_id, run_id, бюджет) |
+| `LlmClient` | `HttpLlmClient` (к сервису llm по JWT, поток событий задачи), `FakeLlmClient` | обычно `HttpLlmClient`: Core Engine, модели, инструменты, бюджет и учёт остаются в llm, models и mcp |
+| `RunContext` | — | создаётся на задачу (owner_id, run_id, job_id, бюджет) |
 
 Рабочий пример без сети и ключей — [examples/library_mode.py](../examples/library_mode.py)
 (проверяется тестом `tests/ops/test_modes.py`):
@@ -133,8 +141,9 @@ pptxgen его и не пропускает — заголовки фильтр�
 uv run --package pptxgen-backend python examples/library_mode.py out.pptx
 ```
 
-Ограничения режима C: PNG-превью, антивирус, разбор документов и поиск делает mcp — без
-сервисов llm и mcp доступны генерация и правка `.pptx` по тексту; сценарий 3 и превью
-требуют их. mcp спрашивает права у backend (`/internal/authz/check`), поэтому для
-`McpModelClient` нужен и он — или свой сервис с тем же контрактом
+Ограничения режима C: генерацию, правку, превью, антивирус, разбор документов и поиск делают
+сервисы llm, models и mcp — без них работают только Security Gate, роутер и хранение
+(`FakeLlmClient` отдаёт заготовку `.pptx`). mcp спрашивает у backend, разрешено ли действие
+(`/internal/authz/check`), поэтому ваш сервис должен отвечать на этот запрос — роутер
+`app.api` подключается как есть, или свой ответ с тем же контрактом
 (`pptxgen_contracts.gateway_api.AuthzRequest` → `AuthzDecision`).

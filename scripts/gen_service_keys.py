@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Ключи JWT сервисов и пароли в .env (замечание преподавателя, п. 4).
+"""Ключи JWT сервисов и пароли в .env (JWT между сервисами, Ed25519).
 
     uv run python scripts/gen_service_keys.py              # или: make env
 
-- .env нет — копируется .env.example, генерируются ключи Ed25519 backend, worker и mcp,
+- .env нет — копируется .env.example, генерируются ключи Ed25519 backend, worker, llm и mcp,
   все change-me заменяются случайными значениями;
 - .env есть — дописываются переменные, которых в нём нет (новые из шаблона; их change-me —
   случайные), генерируются недостающие ключи. Существующие значения не меняются: пароли
   Postgres и S3 в уже созданных томах останутся рабочими;
+- переименованные переменные (REDIS_LLM_PASSWORD → REDIS_MODELS_PASSWORD,
+  LLM_PREFETCH_DENSE_MODEL → MODELS_PREFETCH_DENSE_MODEL) переносят значение в новое имя;
 - устаревшие переменные (LLM_SERVICE_TOKEN, MCP_SERVICE_TOKEN, S3_PUBLIC_ENDPOINT,
-  SIGNED_URL_TTL_S) комментируются.
+  SIGNED_URL_TTL_S и старые имена переименованных) комментируются.
 
 Значения секретов скрипт не печатает.
 """
@@ -23,9 +25,19 @@ from pathlib import Path
 
 from pptxgen_contracts.service_auth import KeyConfigError, generate_keypair, public_key_of
 
-SERVICES = ("BACKEND", "WORKER", "MCP")
+SERVICES = ("BACKEND", "WORKER", "LLM", "MCP")
 PLACEHOLDER = "change-me"
-OBSOLETE = {"LLM_SERVICE_TOKEN", "MCP_SERVICE_TOKEN", "S3_PUBLIC_ENDPOINT", "SIGNED_URL_TTL_S"}
+RENAMED = {
+    "REDIS_LLM_PASSWORD": "REDIS_MODELS_PASSWORD",
+    "LLM_PREFETCH_DENSE_MODEL": "MODELS_PREFETCH_DENSE_MODEL",
+}
+OBSOLETE = {
+    "LLM_SERVICE_TOKEN",
+    "MCP_SERVICE_TOKEN",
+    "S3_PUBLIC_ENDPOINT",
+    "SIGNED_URL_TTL_S",
+    *RENAMED,
+}
 LINE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
 ALPHABET = string.ascii_letters + string.digits
 
@@ -60,17 +72,21 @@ def update(env_text: str | None, template_text: str) -> tuple[str, list[str]]:
     template = parse(template_text.splitlines())
     current = parse(lines)
     added = [key for key in template if key not in current]
+    carried = {RENAMED[old]: value for old, value in current.items() if old in RENAMED}
     if added and not fresh:
         lines += ["", "# ── добавлено scripts/gen_service_keys.py (новые переменные шаблона) ──"]
-        lines += [f"{key}={template[key]}" for key in added]
+        lines += [f"{key}={carried.get(key, template[key])}" for key in added]
         report.append(f"добавлены переменные: {', '.join(added)}")
+        moved = [key for key in added if key in carried]
+        if moved:
+            report.append(f"значения перенесены из старых имён: {', '.join(moved)}")
     for index, line in enumerate(lines):
         match = LINE.match(line.strip())
         if match and match.group(1) in OBSOLETE:
-            lines[index] = f"# устарело (схема backend → mcp → llm): {line}"
+            lines[index] = f"# устарело (новая схема сервисов): {line}"
             report.append(f"закомментирована устаревшая {match.group(1)}")
     values = parse(lines)
-    replaceable = set(values) if fresh else set(added)
+    replaceable = set(values) if fresh else set(added) - set(carried)
     for key in sorted(replaceable):
         if values.get(key) == PLACEHOLDER:
             set_value(lines, key, random_secret(48 if key == "JWT_SECRET" else 32))

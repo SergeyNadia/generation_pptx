@@ -1,7 +1,8 @@
 """Зависимости API: контейнер портов и текущий владелец (JWT или ключ сервиса, режим B).
 
 Задачи выполняет очередь (замечание п. 5): в production — Redis Streams и сервис worker,
-в тестах — сразу в том же потоке (InlineQueue), в e2e-backend — пул потоков (ThreadQueue).
+который передаёт задачу в llm (Core Engine); в тестах — сразу в том же потоке (InlineQueue),
+в e2e-backend — пул потоков (ThreadQueue).
 """
 
 import hmac
@@ -9,26 +10,16 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.core.agent import AgentEngine, ModelFactory, gateway_chat_model
 from app.core.authz import AccessPolicy
-from app.core.chunking import ChunkingConfig
-from app.core.context import ContextBuilder
-from app.core.edit_service import EditConfig, EditService
-from app.core.finish import Finisher
-from app.core.generation import GenerationConfig, Generator
-from app.core.ingest import DocumentPipeline
+from app.core.execution import RUNNABLE_SCENARIOS, JobExecutor
 from app.core.jobs import JobService
-from app.core.ports import FileStore, JobRecord, ModelClient, Repository
-from app.core.prompt_store import PromptStore
-from app.core.quality import QualityConfig
+from app.core.ports import FileStore, JobRecord, LlmClient, Repository
 from app.core.queue import InlineQueue, JobQueue, ThreadQueue
-from app.core.runner import RUNNABLE_SCENARIOS, JobRunner, RunnerConfig
 from app.security.auth import InvalidTokenError, TokenClaims, decode_token
 from app.security.gate import GateLimits
 from app.security.ratelimit import Limiter, RateLimiter
@@ -42,15 +33,12 @@ class Container:
     settings: Settings
     repo: Repository
     files: FileStore
-    models: ModelClient
-    checkpointer: Any = None  # PostgresSaver (база checkpoints); в тестах — InMemorySaver
+    llm: LlmClient
     background: bool = False  # True — пул потоков в процессе (e2e), False — сразу (тесты)
     autostart: bool = True  # False — задачи остаются queued (тесты API без генерации)
-    agent_model: ModelFactory | None = None  # модель Deep Agent; None — orchestrator через mcp
     queue: JobQueue | None = None  # Redis Streams в production (main.py)
     limiter: Limiter | None = None  # RedisRateLimiter в production: общий для реплик
     _login_limiter: Limiter | None = field(default=None, init=False, repr=False)
-    _prompts: PromptStore | None = field(default=None, init=False, repr=False)
 
     @property
     def login_limiter(self) -> Limiter:
@@ -61,18 +49,10 @@ class Container:
         return self._login_limiter
 
     @property
-    def prompts(self) -> PromptStore:
-        """Промпты из Langfuse через mcp; кэш процесса общий для всех задач контейнера."""
-        if self._prompts is None:
-            self._prompts = PromptStore(self.models)
-        return self._prompts
-
-    @property
     def policy(self) -> AccessPolicy:
-        """Ответы на запросы прав от mcp (замечание п. 3)."""
+        """Ответы на запросы доступа от mcp (схема 3.4)."""
         return AccessPolicy(
             self.repo,
-            self.settings.budget_usd,
             self.settings.authz_ttl_s,
             service_owners=bool(self.settings.service_access_key.get_secret_value()),
         )
@@ -82,67 +62,19 @@ class Container:
         limits = GateLimits(
             max_files=self.settings.max_files, max_file_bytes=self.settings.max_file_bytes
         )
-        return JobService(self.repo, self.files, self.models, limits, self.settings.budget_usd)
+        return JobService(self.repo, self.files, self.llm, limits, self.settings.budget_usd)
 
-    @property
-    def documents(self) -> DocumentPipeline:
-        cfg = self.settings
-        chunking = ChunkingConfig(
-            target_min=cfg.chunk_target_min,
-            target_max=cfg.chunk_target_max,
-            min_tokens=cfg.chunk_min_tokens,
-            max_tokens=cfg.chunk_max_tokens,
-        )
-        quality = QualityConfig(
-            min_text_chars=cfg.quality_min_text_chars,
-            allowed_languages=cfg.allowed_language_set,
-        )
-        return DocumentPipeline(self.repo, self.files, self.models, chunking, quality)
-
-    @property
-    def generator(self) -> Generator:
-        cfg = self.settings
-        config = GenerationConfig(
-            max_slides=cfg.max_slides,
-            json_retries=cfg.json_retries,
-            allowed_link_hosts=cfg.allowed_link_host_set,
-            template=Path(cfg.pptx_template) if cfg.pptx_template else None,
-        )
-        return Generator(
-            self.repo, self.files, self.models, self.documents, self.context, config, self.prompts
-        )
-
-    def runner(self) -> JobRunner:
-        config = RunnerConfig(
-            recursion_limit=self.settings.recursion_limit_generate,
-            job_timeout_s=self.settings.job_timeout_s,
-            budget_usd=self.settings.budget_usd,
-        )
-        generator = self.generator
-        model = self.agent_model or gateway_chat_model(self.settings)
-        agent = AgentEngine(generator, model, self.settings.agent_recursion_limit)
-        return JobRunner(
+    def executor(self, retry_transient: bool = False) -> JobExecutor:
+        return JobExecutor(
             self.repo,
-            self.models,
-            generator,
-            config,
-            self.checkpointer,
-            agent,
-            self.editor,
-            Finisher(self.repo, self.files, self.models),
+            self.llm,
+            self.settings.budget_usd,
+            self.settings.core_engine,
+            retry_transient=retry_transient,
         )
-
-    @property
-    def editor(self) -> EditService:
-        config = EditConfig(
-            json_retries=self.settings.json_retries,
-            max_slides=self.settings.max_slides,
-            allowed_link_hosts=self.settings.allowed_link_host_set,
-        )
-        return EditService(self.repo, self.files, self.models, config, self.prompts)
 
     def run_job(self, owner_id: str, job_id: uuid.UUID) -> JobRecord:
-        return self.runner().run(owner_id, job_id)
+        return self.executor().run(owner_id, job_id)
 
     @property
     def jobs_queue(self) -> JobQueue:
@@ -160,15 +92,6 @@ class Container:
         Очередь переполнена — QueueFullError (API отвечает 503), задача остаётся queued."""
         if self.autostart and job.status == "queued" and job.scenario in RUNNABLE_SCENARIOS:
             self.jobs_queue.submit(job.owner_id, job.id)
-
-    @property
-    def context(self) -> ContextBuilder:
-        return ContextBuilder(
-            self.repo,
-            self.models,
-            budget_tokens=self.settings.context_budget_tokens,
-            top_k=self.settings.search_top_k,
-        )
 
 
 def get_container(request: Request) -> Container:

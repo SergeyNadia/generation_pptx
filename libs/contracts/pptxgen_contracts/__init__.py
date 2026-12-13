@@ -1,7 +1,7 @@
 """Общие контракты API pptxgen.
 
 Единственная общая папка вне папок сервисов (раздел 7.1): схемы запросов и ответов,
-которыми обмениваются backend, mcp и llm, чтобы они не расходились, и JWT между сервисами.
+которыми обмениваются backend, llm, models и mcp, чтобы они не расходились, и JWT между сервисами.
 """
 
 from pptxgen_contracts.health import HealthResponse, HealthStatus

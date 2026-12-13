@@ -24,14 +24,16 @@ EXPECTED_SERVICES = {
     "worker",
     "postgres",
     "redis",
-    "mcp-lb",
-    "mcp",
     "llm-lb",
     "llm",
+    "mcp-lb",
+    "mcp",
+    "models-lb",
+    "models",
     "qdrant",
     "seaweedfs",
 }
-SCALED = {"backend", "worker", "mcp", "llm"}
+SCALED = {"backend", "worker", "llm", "mcp", "models"}
 INTERNET = ("1.1.1.1", 443)  # без DNS: проверяем сам выход наружу
 
 PY_TCP = (
@@ -49,12 +51,13 @@ NODE_TCP = (
 )
 PY_ENV = "import json,os;print(json.dumps(sorted(os.environ)))"
 
-# Какие переменные не должны попасть в окружение сервиса (разделы 2.4 и 6, замечания п. 2–4).
+# Какие переменные не должны попасть в окружение сервиса (разделы 2.4 и 6, карта уровня 1).
 FORBIDDEN_ENV = {
-    "backend": ("OPENROUTER", "LANGFUSE", "QDRANT", "IMAGE_BANK", "LLM_URL", "LLM_DB"),
-    "worker": ("OPENROUTER", "LANGFUSE", "QDRANT", "IMAGE_BANK", "LLM_URL", "JWT_SECRET"),
-    "llm": ("QDRANT", "S3_", "JWT_SECRET", "IMAGE_BANK", "SERVICE_JWT_PRIVATE_KEY", "MCP_URL"),
-    "mcp": ("OPENROUTER", "JWT_SECRET", "LLM_DB_PASSWORD", "APP_DB_PASSWORD"),
+    "backend": ("OPENROUTER", "LANGFUSE", "QDRANT", "IMAGE_BANK", "MCP_URL", "LLM_DB", "MODELS"),
+    "worker": ("OPENROUTER", "LANGFUSE", "QDRANT", "IMAGE_BANK", "S3_", "JWT_SECRET", "MCP_URL"),
+    "llm": ("QDRANT", "S3_", "JWT_SECRET", "IMAGE_BANK", "OPENROUTER", "APP_DB_PASSWORD"),
+    "models": ("QDRANT", "S3_", "JWT_SECRET", "LANGFUSE", "SERVICE_JWT_PRIVATE_KEY", "_DB_"),
+    "mcp": ("OPENROUTER", "JWT_SECRET", "LLM_DB_PASSWORD", "APP_DB_PASSWORD", "LANGFUSE"),
 }
 
 
@@ -73,45 +76,58 @@ class Probe:
 
 
 PROBES = [
-    # frontend (замечание п. 1): только балансировщик backend и реплики backend
+    # frontend: только балансировщик backend и реплики backend
     Probe("frontend", "api-lb", 8000, True),
     Probe("frontend", "backend", 8000, True),
     Probe("frontend", "seaweedfs", 8333, False),
+    Probe("frontend", "llm", 8300, False),
     Probe("frontend", "mcp", 8100, False),
-    Probe("frontend", "llm", 8200, False),
+    Probe("frontend", "models", 8200, False),
     Probe("frontend", "postgres", 5432, False),
     Probe("frontend", *INTERNET, False),
-    # backend: postgres, seaweedfs, redis, mcp — да; llm, qdrant, интернет — нет (п. 2)
+    # backend: postgres, seaweedfs, redis, llm-lb — да; mcp, models, qdrant, интернет — нет
     Probe("backend", "postgres", 5432, True),
     Probe("backend", "seaweedfs", 8333, True),
     Probe("backend", "redis", 6379, True),
-    Probe("backend", "mcp-lb", 8100, True),
-    Probe("backend", "llm", 8200, False),
-    Probe("backend", "llm-lb", 8200, False),
+    Probe("backend", "llm-lb", 8300, True),
+    Probe("backend", "mcp-lb", 8100, False),
+    Probe("backend", "models-lb", 8200, False),
     Probe("backend", "qdrant", 6333, False),
     Probe("backend", *INTERNET, False),
-    # worker: как backend, но без входа снаружи
+    # worker: база app, очередь, llm-lb — да; хранилище, mcp, models, интернет — нет
     Probe("worker", "postgres", 5432, True),
     Probe("worker", "redis", 6379, True),
-    Probe("worker", "mcp-lb", 8100, True),
-    Probe("worker", "llm-lb", 8200, False),
-    Probe("worker", "qdrant", 6333, False),
+    Probe("worker", "llm-lb", 8300, True),
+    Probe("worker", "seaweedfs", 8333, False),
+    Probe("worker", "mcp-lb", 8100, False),
+    Probe("worker", "models-lb", 8200, False),
     Probe("worker", *INTERNET, False),
-    # mcp: backend (права), llm-lb, qdrant, seaweedfs, redis, интернет — да; postgres — нет
+    # llm: postgres (checkpoints, llm), mcp-lb, models-lb, интернет (Langfuse) — да;
+    # хранилище, qdrant, redis, backend — нет
+    Probe("llm", "postgres", 5432, True),
+    Probe("llm", "mcp-lb", 8100, True),
+    Probe("llm", "models-lb", 8200, True),
+    Probe("llm", "seaweedfs", 8333, False),
+    Probe("llm", "qdrant", 6333, False),
+    Probe("llm", "redis", 6379, False),
+    Probe("llm", *INTERNET, True, hard=False),
+    # mcp: backend (доступ), qdrant, seaweedfs, redis, интернет (банк картинок) — да;
+    # postgres, models, llm — нет
     Probe("mcp", "backend", 8000, True),
-    Probe("mcp", "llm-lb", 8200, True),
     Probe("mcp", "qdrant", 6333, True),
     Probe("mcp", "seaweedfs", 8333, True),
     Probe("mcp", "redis", 6379, True),
     Probe("mcp", "postgres", 5432, False),
+    Probe("mcp", "models-lb", 8200, False),
+    Probe("mcp", "llm-lb", 8300, False),
     Probe("mcp", *INTERNET, True, hard=False),
-    # llm: postgres, redis, интернет — да; qdrant, seaweedfs, backend — нет
-    Probe("llm", "postgres", 5432, True),
-    Probe("llm", "redis", 6379, True),
-    Probe("llm", "qdrant", 6333, False),
-    Probe("llm", "seaweedfs", 8333, False),
-    Probe("llm", "backend", 8000, False),
-    Probe("llm", *INTERNET, True, hard=False),
+    # models: redis (кэш), интернет (OpenRouter) — да; postgres, qdrant, хранилище, mcp — нет
+    Probe("models", "redis", 6379, True),
+    Probe("models", "postgres", 5432, False),
+    Probe("models", "qdrant", 6333, False),
+    Probe("models", "seaweedfs", 8333, False),
+    Probe("models", "mcp-lb", 8100, False),
+    Probe("models", *INTERNET, True, hard=False),
 ]
 
 # Балансировка: несколько запросов через балансировщик, разные адреса реплик в X-Upstream.
@@ -132,10 +148,11 @@ NODE_UPSTREAMS = (
 BALANCERS = [
     # (откуда, адрес, сервис-реплики)
     ("frontend", "http://api-lb:8000/health", "backend"),
-    ("backend", "http://mcp-lb:8100/health", "mcp"),
-    ("mcp", "http://llm-lb:8200/health", "llm"),
+    ("backend", "http://llm-lb:8300/health", "llm"),
+    ("llm", "http://mcp-lb:8100/health", "mcp"),
+    ("llm", "http://models-lb:8200/health", "models"),
 ]
-# Межсервисный JWT: без токена mcp не пускает, /internal снаружи не виден.
+# Межсервисный JWT: без токена llm, mcp и models не пускают, /internal снаружи не виден.
 PY_STATUS = (
     "import sys, urllib.request, urllib.error\n"
     "req = urllib.request.Request(sys.argv[1], data=b'{}', method='POST',\n"
@@ -146,9 +163,10 @@ PY_STATUS = (
     "    print(e.code)\n"
 )
 STATUS_CHECKS = [
-    ("backend", "http://mcp-lb:8100/mcp", 401, "mcp без JWT"),
-    ("mcp", "http://llm-lb:8200/v1/chat", 401, "llm без JWT"),
-    ("mcp", "http://backend:8000/internal/authz/check", 401, "права без JWT"),
+    ("backend", "http://llm-lb:8300/v1/jobs", 401, "llm без JWT"),
+    ("llm", "http://mcp-lb:8100/mcp", 401, "mcp без JWT"),
+    ("llm", "http://models-lb:8200/v1/chat", 401, "models без JWT"),
+    ("mcp", "http://backend:8000/internal/authz/check", 401, "доступ без JWT"),
 ]
 NODE_STATUS = (
     "fetch(process.argv[1],{method:'POST',body:'{}',headers:{'content-type':'application/json'}})"

@@ -1,7 +1,7 @@
 # pptxgen — основные команды. На Windows без make: см. README, раздел «Команды без make».
 SHELL := /bin/bash
 COMPOSE := docker compose
-PY_SRC := libs/contracts/pptxgen_contracts backend/app llm/llm_service mcp/mcp_service scripts/e2e_backend.py scripts/backup.py scripts/load_test.py scripts/set_env.py scripts/gen_service_keys.py examples/library_mode.py
+PY_SRC := libs/contracts/pptxgen_contracts backend/app llm/llm_engine models/models_service mcp/mcp_service scripts/e2e_backend.py scripts/backup.py scripts/load_test.py scripts/set_env.py scripts/gen_service_keys.py examples/library_mode.py
 DOCKERFILES := $(wildcard */docker/Dockerfile)
 
 .PHONY: help env sync up down down-v ps logs stack-check persistence-check test test-infra-up test-infra-down test-integration lint fmt typecheck \
@@ -93,28 +93,28 @@ fe-e2e: ## frontend: e2e Playwright в режиме fake (нужен next build;
 	cd frontend && npx playwright test
 
 eval-fake: ## оценка на мини-датасете в режиме fake (проверка конвейера, без ключей)
-	uv run --package pptxgen-backend python -m app.eval run --mode fake \
+	uv run --package pptxgen-llm python -m llm_engine.eval run --mode fake \
 		--dataset eval/datasets/mini.jsonl --dataset eval/datasets/attacks.jsonl --out eval/reports/fake
 
 eval-stack: ## оценка на стенде: кейсы + атаки, graph и agent, судья и оценки в Langfuse (ARGS=--frameworks)
-	docker compose run --rm --no-deps -v ./eval:/srv/eval backend python -m app.eval run --mode stack \
+	docker compose run --rm --no-deps -v ./eval:/srv/eval llm python -m llm_engine.eval run --mode stack \
 		--dataset eval/datasets/cases.jsonl --dataset eval/datasets/attacks.jsonl \
 		--out eval/reports/stack --push $(ARGS)
 
 prompts-push: ## встроенные системные промпты → Langfuse (версия 1, метка production)
-	docker compose run --rm --no-deps backend python -m app.eval prompts push --mode stack
+	docker compose run --rm --no-deps llm python -m llm_engine.eval prompts push --mode stack
 
-autofix: ## автоисправление промпта через mcp и Langfuse: make autofix PROMPT=slide-writer.system
-	docker compose run --rm --no-deps -v ./eval:/srv/eval backend python -m app.eval autofix \
+autofix: ## автоисправление промпта в llm (Langfuse + mcp): make autofix PROMPT=slide-writer.system
+	docker compose run --rm --no-deps -v ./eval:/srv/eval llm python -m llm_engine.eval autofix \
 		--mode stack --prompt $(PROMPT) --engines graph \
 		--dataset eval/datasets/cases.jsonl --dataset eval/datasets/attacks.jsonl \
 		--out eval/reports/autofix
 
 eval-autofix-fake: ## конвейер автоисправления в режиме fake (CI, без ключей)
-	uv run --package pptxgen-backend python -m app.eval autofix --mode fake --prompt slide-writer.system \
+	uv run --package pptxgen-llm python -m llm_engine.eval autofix --mode fake --prompt slide-writer.system \
 		--dataset eval/datasets/mini.jsonl --dataset eval/datasets/attacks.jsonl --out eval/reports/autofix-fake
 
-backup: ## резервная копия стенда в backups/<время> (frontend, backend, llm ненадолго останавливаются)
+backup: ## резервная копия стенда в backups/<время> (frontend, backend, worker, llm ненадолго останавливаются)
 	python scripts/backup.py backup
 
 restore: ## восстановить стенд: make restore DIR=backups/<время> (данные заменяются)

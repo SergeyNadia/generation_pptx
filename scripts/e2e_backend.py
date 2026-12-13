@@ -1,12 +1,13 @@
 """backend для e2e-тестов frontend (Playwright) — режим fake без llm, mcp и баз.
 
-Настоящее приложение backend (API, роутер, Security Gate, граф генерации, правка, проверки)
-с портами в памяти: MemoryRepository, MemoryFileStore (файлы отдаёт сам backend),
-FakeModelClient (валидный JSON по схемам, фейковые разбор документов и рендер PNG).
-Маркеры в тексте запроса для сценариев отказа: «#budget» — исчерпан бюджет на втором
-слайде. Editor-агент сценария 2 добавляет заметки к первому слайду.
+Настоящее приложение backend (API, роутер, Security Gate, очередь, запись итогов задач,
+выдача файлов) с портами в памяти: MemoryRepository, MemoryFileStore (файлы отдаёт сам
+backend), FakeLlmClient (антивирус находит EICAR; задача даёт .pptx и PNG-превью; сценарий 3
+отсеивает документы без текста; правка добавляет заметки к первому слайду). Маркер «#budget»
+в тексте запроса — задача завершается ошибкой budget_exceeded.
 
-    uv run python scripts/e2e_backend.py --port 8000 --fixtures frontend/e2e/fixtures
+    uv run --package pptxgen-backend python scripts/e2e_backend.py --port 8000 \\
+        --fixtures frontend/e2e/fixtures
 
 Пишет тестовые файлы (pdf с текстом, pptx, pdf с EICAR) в каталог --fixtures.
 Только для тестов: секреты здесь фиксированные, данные живут до остановки процесса.
@@ -14,20 +15,14 @@ FakeModelClient (валидный JSON по схемам, фейковые ра�
 
 import argparse
 import base64
-import json
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from app.adapters.memory import FakeModelClient, MemoryFileStore, MemoryRepository
+from app.adapters.memory import FakeLlmClient, MemoryFileStore, MemoryRepository, minimal_pptx
 from app.api.deps import Container
-from app.core.ports import BudgetExceededError, RunContext
-from app.core.pptx_builder import BuiltSlide, build_presentation
-from app.core.schemas import SlideSpec
 from app.main import create_app
 from app.settings import Settings
-from langgraph.checkpoint.memory import InMemorySaver
-from pptxgen_contracts.llm_api import ChatResponse, Usage
 from pydantic import SecretStr
 
 REPORT = (
@@ -45,30 +40,11 @@ def pdf(body: bytes) -> bytes:
     return b"%PDF-1.7\n1 0 obj << >> stream\n" + body + b"\nendstream endobj\n%%EOF\n"
 
 
-class E2EModels(FakeModelClient):
-    def chat(
-        self, ctx: RunContext, role: str, messages: list[dict[str, Any]], **kw: Any
-    ) -> ChatResponse:
-        request = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
-        if "#budget" in request and ctx.step == "slide:2":
-            raise BudgetExceededError("бюджет запуска 0.20 USD исчерпан")
-        if ctx.step == "edit:plan":
-            plan = {"operations": [{"op": "set_notes", "slide": 1, "notes": "Заметки из e2e"}]}
-            return ChatResponse(content=json.dumps(plan), model="e2e", usage=Usage())
-        return super().chat(ctx, role, messages, **kw)
-
-
 def write_fixtures(target: Path) -> None:
     target.mkdir(parents=True, exist_ok=True)
     (target / "report.pdf").write_bytes(pdf(b"BT /F1 12 Tf (" + REPORT.encode() + b") Tj ET"))
     (target / "eicar.pdf").write_bytes(pdf(EICAR))
-    specs = [
-        SlideSpec(title="Отчёт", layout="title", bullets=[{"text": "2025"}]),
-        SlideSpec(title="Итоги", bullets=[{"text": "Выручка выросла"}]),
-    ]
-    (target / "deck.pptx").write_bytes(
-        build_presentation("Отчёт", [BuiltSlide(s) for s in specs]).data
-    )
+    (target / "deck.pptx").write_bytes(minimal_pptx(["Отчёт", "Итоги"]))
 
 
 def build() -> Any:
@@ -78,12 +54,11 @@ def build() -> Any:
         settings,
         MemoryRepository(),
         files,
-        E2EModels(files),
-        checkpointer=InMemorySaver(),
+        FakeLlmClient(files),
         background=True,  # как в production: задача идёт в фоне (очередь), статусы — по SSE
     )
     # .pptx и PNG отдаёт сам backend (GET /versions/{id}/file, /previews/{n}): браузер
-    # ходит только во frontend, а тот — только в backend (замечание п. 1)
+    # ходит только во frontend, а тот — только в backend
     return create_app(settings, run_startup=False, container=container)
 
 

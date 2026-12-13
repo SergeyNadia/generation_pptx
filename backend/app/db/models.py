@@ -144,29 +144,9 @@ class Document(OwnedMixin, CreatedAtMixin, Base):
     language: Mapped[str | None] = mapped_column(String(8))
 
 
-class Chunk(OwnedMixin, CreatedAtMixin, Base):
-    """Текст и метаданные чанка; векторы этого же чанка лежат в Qdrant под тем же id."""
-
-    __tablename__ = "chunks"
-    __table_args__ = (UniqueConstraint("document_id", "ordinal"),)
-
-    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    document_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("documents.id", ondelete="CASCADE"), index=True
-    )
-    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
-    ordinal: Mapped[int] = mapped_column(Integer)
-    text: Mapped[str] = mapped_column(Text)
-    heading_path: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
-    pages: Mapped[list[int]] = mapped_column(JSONB, default=list, server_default="[]")
-    element_type: Mapped[str] = mapped_column(String(32), default="text", server_default="text")
-    language: Mapped[str | None] = mapped_column(String(8))
-    token_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    text_hash: Mapped[str] = mapped_column(String(64), index=True)
-
-
 class SlideSource(OwnedMixin, Base):
-    """Связь «слайд → чанк» для проверки привязки и RAGAS (раздел 1)."""
+    """Связь «слайд → чанк» для проверки привязки и RAGAS (раздел 1). Чанк — точка Qdrant
+    (текст в payload), поэтому chunk_id без внешнего ключа."""
 
     __tablename__ = "slide_sources"
 
@@ -174,7 +154,5 @@ class SlideSource(OwnedMixin, Base):
         ForeignKey("presentation_versions.id", ondelete="CASCADE"), primary_key=True
     )
     slide_index: Mapped[int] = mapped_column(Integer, primary_key=True)
-    chunk_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("chunks.id", ondelete="CASCADE"), primary_key=True
-    )
+    chunk_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     score: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")

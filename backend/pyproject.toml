@@ -1,7 +1,7 @@
 [project]
 name = "pptxgen-backend"
 version = "0.1.0"
-description = "pptxgen backend: API, Security Gate, роутер, Core Engine, сборка .pptx"
+description = "pptxgen backend: API, JWT пользователей, Security Gate, роутер, проверка доступа, очередь задач, выдача файлов"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pptxgen-contracts",
@@ -12,17 +12,12 @@ dependencies = [
     "alembic>=1.20",
     "psycopg[binary]>=3.3",
     "boto3>=1.44",
-    "langgraph-checkpoint-postgres>=3.2",
     "pyjwt>=2.15",
     "argon2-cffi>=25.1",
     "python-multipart>=0.0.34",
     "defusedxml>=0.7.1",
-    "python-pptx>=1.0.2",
-    "langgraph>=1.0",
-    "psycopg-pool>=3.2",
-    "deepagents>=0.7",
-    "langchain-openai>=1.0",
     "redis>=6.0",
+    "httpx>=0.29",
 ]
 
 

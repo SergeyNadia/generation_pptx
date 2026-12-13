@@ -1,11 +1,11 @@
-# Балансировщик ${LB_UPSTREAM_HOST}:${LB_UPSTREAM_PORT} (замечание преподавателя, п. 5–6).
+# Балансировщик ${LB_UPSTREAM_HOST}:${LB_UPSTREAM_PORT} (реплики сервиса за одним адресом).
 # Реплики берутся из встроенного DNS Docker (127.0.0.11) и перечитываются каждые 5 с:
 # `docker compose up --scale <сервис>=N` не требует перезапуска балансировщика.
 resolver 127.0.0.11 valid=5s ipv6=off;
 
 upstream pool {
     zone pool 64k;
-    least_conn;  # длинные запросы к моделям: меньше активных соединений — туда и шлём
+    least_conn;  # длинные запросы (задачи, модели): меньше активных соединений — туда и шлём
     server ${LB_UPSTREAM_HOST}:${LB_UPSTREAM_PORT} resolve max_fails=2 fail_timeout=10s;
     keepalive 32;
 }
@@ -35,7 +35,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Request-Id $request_id;
         add_header X-Upstream $upstream_addr always;
-        # SSE-статусы задач и потоковые ответы MCP: без буферизации
+        # SSE-статусы задач, поток событий задачи llm и ответы MCP: без буферизации
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_read_timeout ${LB_READ_TIMEOUT};

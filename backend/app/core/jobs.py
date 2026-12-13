@@ -13,7 +13,7 @@ from app.core.ports import (
     DocumentRecord,
     FileStore,
     JobRecord,
-    ModelClient,
+    LlmClient,
     NewDocument,
     NotFoundError,
     Repository,
@@ -66,13 +66,13 @@ class JobService:
         self,
         repo: Repository,
         files: FileStore,
-        models: ModelClient,
+        llm: LlmClient,
         limits: GateLimits,
         budget_usd: Decimal,
     ) -> None:
         self.repo = repo
         self.files = files
-        self.models = models
+        self.llm = llm
         self.limits = limits
         self.budget_usd = budget_usd
 
@@ -151,8 +151,8 @@ class JobService:
                 stored.append((item, key))
             infected = []
             for item, key in stored:
-                verdict = self.models.call_tool(ctx.at("scan_file"), "scan_file", {"key": key})
-                if verdict.get("verdict") != "clean":
+                verdict = self.llm.scan(ctx.at("scan_file"), key)  # backend → llm → mcp
+                if verdict.verdict != "clean":
                     infected.append(item.filename)
         except Exception:
             for _, key in stored:
