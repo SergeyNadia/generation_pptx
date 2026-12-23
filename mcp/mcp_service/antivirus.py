@@ -53,7 +53,10 @@ class ClamdScanner:
         if ":" in self.address and not self.address.startswith("/"):
             host, port = self.address.rsplit(":", 1)
             return socket.create_connection((host, int(port)), timeout=self.timeout_s)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        family = getattr(socket, "AF_UNIX", None)
+        if family is None:  # Windows: unix-сокетов нет — clamd недоступен (fail closed)
+            raise OSError("unix-сокеты недоступны на этой платформе")
+        sock = socket.socket(family, socket.SOCK_STREAM)
         sock.settimeout(self.timeout_s)
         sock.connect(self.address)
         return sock

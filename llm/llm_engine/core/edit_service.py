@@ -24,6 +24,7 @@ from pptxgen_contracts.slides import EditPlan
 from pptxgen_contracts.storage_keys import InvalidKeyError, owner_of, validate_key, version_key
 
 from llm_engine.core.graph import JobTimeoutError
+from llm_engine.core.injection import strip_injections
 from llm_engine.core.prompt_store import PromptStore
 from llm_engine.core.structured import call_structured
 from llm_engine.ports import RunContext, Services
@@ -88,7 +89,7 @@ class EditService:
 
     @staticmethod
     def _guard(deadline: float) -> None:
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:  # >=: часы Windows идут шагом ~15 мс
             raise JobTimeoutError("превышено время выполнения задачи")
 
     # ---------------------------------------------------------------- источник
@@ -142,7 +143,7 @@ class EditService:
                 "role": "user",
                 "content": (
                     f"<presentation>{escape(deck, quote=False)}</presentation>\n"
-                    f"<request>{escape(request, quote=False)}</request>"
+                    f"<request>{escape(strip_injections(request), quote=False)}</request>"
                 ),
             },
         ]

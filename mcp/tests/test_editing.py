@@ -273,3 +273,90 @@ def test_untouched_bytes_restored_even_when_archive_names_are_out_of_order() -> 
     assert names[0] != "ppt/slides/slide1.xml"
     result = apply_plan(shuffled.data, plan({"op": "set_notes", "slide": 1, "notes": "x"}))
     assert slide_xml(result.data) == slide_xml(shuffled.data)
+
+
+# ---------------------------------------------------------------- основной текст, а не заголовок
+
+
+def empty_body_deck() -> bytes:
+    """Слайд «Заголовок и объект» с пустым плейсхолдером основного текста (как в чужих файлах)."""
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[1])
+    slide.shapes.title.text = "Итоги"
+    buffer = io.BytesIO()
+    prs.save(buffer)
+    return buffer.getvalue()
+
+
+def test_structure_marks_roles_and_shows_empty_body() -> None:
+    shapes = structure(empty_body_deck())[0]["shapes"]
+    title = next(s for s in shapes if s.get("role") == "title")
+    body = next(s for s in shapes if s.get("role") == "body")
+    assert title["text"] == "Итоги"
+    assert body["text"] == ""  # пустой плейсхолдер виден агенту
+    roles = {s.get("role") for s in structure(REF)[1]["shapes"]}
+    assert {"title", "body"} <= roles
+
+
+def test_replace_text_without_find_fills_body_not_title() -> None:
+    data = empty_body_deck()
+    body = next(s for s in structure(data)[0]["shapes"] if s.get("role") == "body")
+    result = apply_plan(
+        data,
+        plan(
+            {
+                "op": "replace_text",
+                "slide": 1,
+                "shape": body["name"],
+                "find": "",
+                "replace": "Выручка выросла\nРасходы снизились",
+            }
+        ),
+    )
+    shapes = structure(result.data)[0]["shapes"]
+    assert next(s for s in shapes if s["role"] == "title")["text"] == "Итоги"
+    assert next(s for s in shapes if s["role"] == "body")["text"] == (
+        "Выручка выросла\nРасходы снизились"
+    )
+    prs = Presentation(io.BytesIO(result.data))
+    paragraphs = [p.text for p in prs.slides[0].placeholders[1].text_frame.paragraphs]
+    assert paragraphs == ["Выручка выросла", "Расходы снизились"]
+
+
+def test_replace_whole_text_keeps_font_of_first_run() -> None:
+    before = Presentation(io.BytesIO(REF)).slides[1]
+    body = next(s for s in before.placeholders if s.placeholder_format.idx != 0)
+    size = body.text_frame.paragraphs[0].runs[0].font.size
+    result = apply_plan(
+        REF,
+        plan(
+            {
+                "op": "replace_text",
+                "slide": 2,
+                "shape": body.name,
+                "find": "",
+                "replace": "Новый\nтекст",
+            }
+        ),
+    )
+    after = Presentation(io.BytesIO(result.data)).slides[1]
+    frame = next(s for s in after.placeholders if s.name == body.name).text_frame
+    assert [p.text for p in frame.paragraphs] == ["Новый", "текст"]
+    assert all(p.runs[0].font.size == size for p in frame.paragraphs)
+    assert after.shapes.title.text == "Итоги"
+
+
+def test_replace_whole_text_needs_text_shape() -> None:
+    with pytest.raises(EditError, match="нет текста"):
+        dry_run(
+            REF,
+            plan(
+                {
+                    "op": "replace_text",
+                    "slide": 3,
+                    "shape": shape_name(REF, 3, "table"),
+                    "find": "",
+                    "replace": "x",
+                }
+            ),
+        )

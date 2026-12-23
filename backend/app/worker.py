@@ -33,7 +33,8 @@ def main() -> int:
     if not settings.redis_url.get_secret_value():
         print("REDIS_URL не задан: воркеру нечего слушать", file=sys.stderr)
         return 2
-    # S3 воркеру не нужен и недоступен: он не в сети storage (check_stack: worker -> seaweedfs закрыт)
+    # S3 воркеру не нужен и недоступен: он не в сети storage
+    # (check_stack: worker -> seaweedfs закрыт)
     resources = startup(settings, with_files=False)
     if resources.queue is None or resources.engine is None:
         raise RuntimeError("очередь или база не созданы")

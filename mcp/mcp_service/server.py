@@ -188,10 +188,13 @@ def build_server(state: ServiceState | None = None) -> MCPServer:
     async def write(key: str, data: bytes, media_type: str, sections: tuple[str, ...]) -> None:
         await asyncio.to_thread(state.require_storage().put, key, data, media_type, sections)
 
-    async def fetch_image(caller: Caller, query: str) -> tuple[str, bytes, dict[str, Any]]:
+    async def fetch_image(
+        caller: Caller, query: str, exclude: list[str] | None = None
+    ) -> tuple[str, bytes, dict[str, Any]]:
         if state.images is None:
             raise ImageBankError("банк картинок не настроен")
-        found = await state.images.find(query)
+        skip = frozenset(PurePosixPath(k).stem for k in exclude or [])
+        found = await state.images.find(query, skip)
         digest = hashlib.sha256(found.data).hexdigest()[:32]
         key = validate_key(f"images/{caller.owner_id}/{digest}{found.extension}", ("images",))
         await write(key, found.data, found.media_type, ("images",))
@@ -252,12 +255,17 @@ def build_server(state: ServiceState | None = None) -> MCPServer:
 
     @server.tool(
         name="find_image",
-        description="Картинка из банка по запросу; проверка формата и размера, images/<owner>/…",
+        description=(
+            "Картинка из банка по запросу (на английском); проверка формата и размера, "
+            "images/<owner>/…; exclude — ключи картинок, которые уже есть на других слайдах"
+        ),
     )
-    async def find_image(query: str, ctx: Context) -> dict[str, Any]:
+    async def find_image(
+        query: str, ctx: Context, exclude: list[str] | None = None
+    ) -> dict[str, Any]:
         async def work(caller: Caller) -> dict[str, Any]:
             await allow(caller, "find_image")
-            key, _, info = await fetch_image(caller, query)
+            key, _, info = await fetch_image(caller, query, (exclude or [])[:50])
             return {"key": key, **info}
 
         return await _guarded(ctx, work)

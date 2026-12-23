@@ -71,8 +71,17 @@ class ChartSpec(Strict):
 SlideLayout = Literal["title", "title_content", "two_content", "section", "table", "chart", "image"]
 
 
+def _require_bullets(schema: dict[str, Any]) -> None:
+    """bullets — обязательное поле схемы для модели (пустой список допустим у title и section)."""
+    required = schema.setdefault("required", [])
+    if "bullets" not in required:
+        required.append("bullets")
+
+
 class SlideSpec(Strict):
     """JSON одного слайда, который возвращает slide-writer."""
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_require_bullets)
 
     title: Text120
     layout: SlideLayout = "title_content"
@@ -122,11 +131,25 @@ class Plan(Strict):
 
 
 class ReplaceText(Strict):
+    """Замена фрагмента `find` или — при пустом `find` — всего текста фигуры `shape`.
+
+    Пустой `find` заполняет и пустой плейсхолдер (основной текст, подзаголовок);
+    абзацы в `replace` разделяются переводом строки.
+    """
+
     op: Literal["replace_text"]
     slide: SlideNo
-    find: Annotated[str, Field(min_length=1, max_length=500)]
-    replace: Annotated[str, Field(max_length=500)]
+    find: str = Field(
+        max_length=500, description='Фрагмент для замены; "" — заменить весь текст фигуры shape'
+    )
+    replace: Annotated[str, Field(max_length=2000)]
     shape: ShapeRef | None = None
+
+    @model_validator(mode="after")
+    def whole_text_needs_shape(self) -> Self:
+        if not self.find and self.shape is None:
+            raise ValueError('replace_text с find "": укажите shape — чей текст заменить целиком')
+        return self
 
 
 class AddSlide(Strict):

@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from mcp_service.storage import MemoryStorage
 FIXTURES = Path(__file__).parent / "fixtures"
 DOCLING = os.environ.get("TEST_DOCLING_PYTHON", "")
 needs_docling = pytest.mark.skipif(not DOCLING, reason="нет TEST_DOCLING_PYTHON")
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="только Linux: sh, killpg, AF_UNIX")
 DOC_ID = str(uuid.uuid4())
 
 
@@ -76,6 +78,7 @@ def test_rejections_before_docling() -> None:
         parse("uploads/u/j/a.pdf", "not-a-uuid", fixture("report.pdf"), config())
 
 
+@posix_only
 async def test_hung_parser_is_killed(tmp_path: Path) -> None:
     slow = tmp_path / "slow-python"
     slow.write_text("#!/bin/sh\nsleep 60\n")
@@ -153,6 +156,7 @@ async def test_elements_for_chunking() -> None:
     assert answer["stats"]["elements"] == len(data["elements"])
 
 
+@posix_only
 def test_worker_elements_are_validated(tmp_path: Path) -> None:
     """Воркер — граница доверия: элементы неверного формата дают failed, а не мусор в parsed/."""
     fake = tmp_path / "fake-python"

@@ -4,6 +4,7 @@
 import importlib.util
 import os
 import shlex
+import shutil
 import subprocess
 import uuid
 from collections.abc import Sequence
@@ -158,6 +159,8 @@ def test_pg_dump_restore_flags_roundtrip(tmp_path: Path) -> None:
     dsn = os.environ.get("TEST_PG_ADMIN_DSN")
     if not dsn:
         pytest.skip("нет TEST_PG_ADMIN_DSN")
+    if shutil.which("pg_dump") is None or shutil.which("sh") is None:
+        pytest.skip("нужны pg_dump и sh в PATH")
     db = f"backup_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(dsn, autocommit=True) as admin:
         admin.execute(f"CREATE DATABASE {db}")

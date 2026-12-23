@@ -12,6 +12,7 @@ from mcp_service.decks.output_filter import REMOVED_LINK, filter_spec, filter_te
 from PIL import Image
 from pptx import Presentation
 from pptx.enum.shapes import PP_PLACEHOLDER
+from pptx.oxml.ns import qn
 from pptxgen_contracts.slides import SlideSpec
 
 
@@ -153,3 +154,29 @@ def test_filter_spec_cleans_every_text_field() -> None:
     assert "example" not in dumped
     assert "\\u0007" not in dumped
     assert clean.bullets[0].text == REMOVED_LINK
+
+
+def test_text_next_to_picture_has_bullets_and_half_width() -> None:
+    spec = SlideSpec(
+        title="Склад",
+        layout="image",
+        image_query="warehouse",
+        bullets=[{"text": "Первый тезис"}, {"text": "Подпункт", "level": 1}],
+    )
+    data = build_presentation("Т", [BuiltSlide(spec, png())]).data
+    slide = Presentation(io.BytesIO(data)).slides[0]
+    [box] = [s for s in slide.shapes if s.has_text_frame and "Первый" in s.text_frame.text]
+    marks = [p._p.pPr.find(qn("a:buChar")).get("char") for p in box.text_frame.paragraphs]
+    assert marks == ["•", "–"]
+    assert box.width >= Presentation(io.BytesIO(data)).slide_width * 0.4
+
+
+def test_section_with_many_bullets_is_built_as_content_slide() -> None:
+    bullets = [{"text": f"Тезис {n}"} for n in range(1, 6)]
+    spec = SlideSpec(title="Раздел", layout="section", bullets=bullets)
+    [info] = describe(build_presentation("Т", [BuiltSlide(spec)]).data)
+    assert info["layout"] == "Title and Content"
+    short = SlideSpec(title="Раздел", layout="section", bullets=[{"text": "Подзаголовок"}])
+    assert describe(build_presentation("Т", [BuiltSlide(short)]).data)[0]["layout"] != (
+        "Title and Content"
+    )

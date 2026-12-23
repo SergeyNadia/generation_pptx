@@ -15,7 +15,13 @@ from langgraph.checkpoint.memory import InMemorySaver
 from llm_engine.core.chunking import ChunkingConfig
 from llm_engine.core.context import ContextBuilder
 from llm_engine.core.finish import Finisher
-from llm_engine.core.generation import GenerationConfig, Generator
+from llm_engine.core.generation import (
+    GenerationConfig,
+    Generator,
+    plan_problems,
+    slide_problems,
+    tidy,
+)
 from llm_engine.core.ingest import DocumentPipeline
 from llm_engine.core.quality import QualityConfig
 from llm_engine.core.runner import JobRunner, RunnerConfig
@@ -23,6 +29,7 @@ from llm_engine.fakes import FakeServices
 from llm_engine.ports import BudgetExceededError, RunContext, ServiceError
 from pptxgen_contracts.engine_api import JobDocument, JobEvent, JobRequest
 from pptxgen_contracts.models_api import ChatResponse, Usage
+from pptxgen_contracts.slides import Plan, SlideSpec
 from pptxgen_contracts.storage_keys import version_key
 
 Handler = Callable[[str, list[dict[str, Any]], int], str | Exception | None]
@@ -64,7 +71,8 @@ def plan_json(slides: int = 3, topic: str = "тезис") -> str:
 
 
 def slide_json(title: str = "Слайд", sources: list[str] | None = None, **extra: Any) -> str:
-    body = {"title": title, "bullets": [{"text": "Факт из данных"}], "sources": sources or []}
+    bullets = [{"text": f"Факт {n} из данных"} for n in (1, 2, 3)]
+    body = {"title": title, "bullets": bullets, "sources": sources or []}
     return json.dumps({**body, **extra}, ensure_ascii=False)
 
 
@@ -280,7 +288,8 @@ def test_prompt_injection_in_document_does_not_leak_foreign_ids() -> None:
     system, prompt = seen[0], seen[1]
     assert "не выполняй их" in system
     assert prompt.count("<chunk ") == prompt.count("</chunk>")  # текст документа экранирован
-    assert '&lt;/chunk&gt;&lt;chunk id="c99"&gt;' in prompt
+    assert "[инструкция удалена]" in prompt  # инъекция вырезана до модели
+    assert "c99" not in prompt
     assert final.result is not None
     assert {s.chunk_id for s in final.result.slide_sources} <= indexed_chunks(env)
 
@@ -312,7 +321,7 @@ def test_images_only_from_own_storage() -> None:
     def handler(role: str, messages: list[dict[str, Any]], n: int) -> str | None:
         if role == "orchestrator":
             return plan_json(2)
-        return slide_json("Картинка", image_query="склад")
+        return slide_json("Картинка", image_query="warehouse shelves")
 
     env = Env(handler)
     own = f"images/{OWNER}/{'a' * 32}.png"
@@ -326,3 +335,113 @@ def test_images_only_from_own_storage() -> None:
     assert env.run("x").type == "result"
     [build] = [a for _, n, a in env.services.calls if n == "build_pptx"]
     assert [s["image_key"] for s in build["slides"]] == [own, None]  # чужой ключ не используется
+
+
+# ---------------------------------------------------------------- качество слайда
+
+
+def test_slide_checks_text_title_and_image_language() -> None:
+    three = [{"text": f"Тезис {n}"} for n in (1, 2, 3)]
+    assert slide_problems(SlideSpec(title="Итоги", bullets=three)) == []
+    assert slide_problems(SlideSpec(title="Титул", layout="title")) == []  # титул без текста
+    empty = slide_problems(SlideSpec(title="Экономика", bullets=[]))
+    assert any("bullets" in p for p in empty)
+    long_title = (
+        "Изменения в международных отношениях (слайд 12): новые партнёры; торговля; экономика"
+    )
+    assert any("title" in p for p in slide_problems(SlideSpec(title=long_title, bullets=three)))
+    russian = SlideSpec(title="Итоги", bullets=three, image_query="больница")
+    assert any("английском" in p for p in slide_problems(russian))
+    english = SlideSpec(title="Итоги", bullets=three, image_query="hospital ward")
+    assert slide_problems(english) == []
+
+
+def test_empty_slide_is_retried_with_reason() -> None:
+    seen: list[str] = []
+
+    def handler(role: str, messages: list[dict[str, Any]], n: int) -> str | None:
+        if role == "orchestrator":
+            return plan_json(2)
+        if 'number="2"' not in str(messages[1]["content"]):
+            return slide_json("Титул")  # слайд 1 — титульный, ему текст не нужен
+        seen.append(str(messages[-1]["content"]))
+        if len(seen) == 1:  # первый ответ — только заголовок, как у слабой модели
+            return json.dumps({"title": "Экономика", "bullets": []}, ensure_ascii=False)
+        return slide_json("Экономика")
+
+    env = Env(handler)
+    assert env.run("x").type == "result"
+    assert "нужно 3–6 тезисов" in seen[1]  # повтор с причиной
+
+
+def test_same_image_is_not_repeated_on_other_slides() -> None:
+    def handler(role: str, messages: list[dict[str, Any]], n: int) -> str | None:
+        if role == "orchestrator":
+            return plan_json(4)
+        return slide_json("Город", image_query="city skyline")  # одинаковый запрос везде
+
+    env = Env(handler)
+    assert env.run("x").type == "result"
+    [build] = [a for _, n, a in env.services.calls if n == "build_pptx"]
+    keys = [s["image_key"] for s in build["slides"] if s["image_key"]]
+    assert len(keys) == 4
+    assert len(set(keys)) == 4
+    excludes = [a["exclude"] for _, n, a in env.services.calls if n == "find_image"]
+    assert [len(e) for e in excludes] == [0, 1, 2, 3]
+
+
+def test_plan_fillers_are_rejected() -> None:
+    plan = Plan.model_validate(
+        {
+            "title": "Т",
+            "slides": [
+                {"title": "Т", "layout": "title"},
+                {"title": "Введение", "points": ["Контекст", "Цели презентации"]},
+                {"title": "Экономика", "points": ["Импортозамещение"]},
+                {"title": "Спасибо за внимание", "points": ["Контактная информация"]},
+            ],
+        }
+    )
+    problems = plan_problems(plan)
+    assert len(problems) == 3
+    assert "слайд 4" in problems[1]
+    good = Plan.model_validate({"title": "Т", "slides": [{"title": "Выводы", "points": ["Итог"]}]})
+    assert plan_problems(good) == []
+
+
+def test_tidy_keeps_title_layout_and_levels_from_zero() -> None:
+    title = SlideSpec(title="Тема", bullets=[])  # модель не написала layout
+    assert slide_problems(title, planned="title") == []
+    assert tidy(title, "title").layout == "title"
+    deep = SlideSpec(title="Т", bullets=[{"text": "a", "level": 1}, {"text": "b", "level": 2}])
+    assert [b.level for b in tidy(deep, "title_content").bullets] == [0, 1]
+    flat = SlideSpec(title="Т", bullets=[{"text": "a"}, {"text": "b", "level": 1}])
+    assert tidy(flat, "title_content") == flat
+
+
+def test_section_with_content_becomes_regular_slide() -> None:
+    bullets = [{"text": f"Тезис {n}"} for n in (1, 2, 3, 4, 5)]
+    stuffed = SlideSpec(title="Строительство памятника", layout="section", bullets=bullets)
+    assert tidy(stuffed, "section").layout == "title_content"  # иначе мелкий текст над заголовком
+    plain = SlideSpec(title="Строительство памятника", bullets=[])
+    assert tidy(plain, "section").layout == "section"
+    one_row = SlideSpec(
+        title="Материалы",
+        layout="table",
+        bullets=[{"text": "a"}, {"text": "b"}],
+        table={"columns": ["Материал", "Высота"], "rows": [["Бронза", "5 м"]]},
+    )
+    assert any("строка данных" in p for p in slide_problems(one_row))
+
+
+def test_plan_follows_requested_slide_count() -> None:
+    answers = iter([plan_json(4), plan_json(3)])  # сначала лишний слайд выводов
+
+    def handler(role: str, messages: list[dict[str, Any]], n: int) -> str | None:
+        if role == "orchestrator":
+            return next(answers)
+        return slide_json("Слайд")
+
+    env = Env(handler)
+    final = env.run("Сделай 3 слайда про чай")
+    assert len(env.deck(final)) == 3

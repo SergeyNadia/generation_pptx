@@ -63,7 +63,11 @@ class Steps(FakeServices):
 
 class Env:
     def __init__(
-        self, script: list[AIMessage], fail_on_slide: int | None = None, limit: int = 100
+        self,
+        script: list[AIMessage],
+        fail_on_slide: int | None = None,
+        limit: int = 100,
+        auto_save: bool = True,
     ) -> None:
         self.services = Steps(fail_on_slide)
         self.script: Iterator[AIMessage] = iter(script)
@@ -72,7 +76,10 @@ class Env:
             self.services, documents, ContextBuilder(self.services), GenerationConfig()
         )
         self.agent = AgentEngine(
-            self.generator, lambda ctx: ScriptedAgentModel(messages=self.script), limit
+            self.generator,
+            lambda ctx: ScriptedAgentModel(messages=self.script),
+            limit,
+            auto_save=auto_save,
         )
 
     def run(self, text: str, engine: str = "agent") -> JobEvent:
@@ -138,9 +145,53 @@ def test_rewrite_and_review_use_same_slide_function() -> None:
 
 
 def test_agent_that_never_saves_fails_clearly() -> None:
-    env = Env([call("make_plan"), AIMessage(content="Я подумаю")])
-    assert code(env.run("x")) == "agent_incomplete"
+    # после двух напоминаний агент всё равно не сохраняет — понятная ошибка с вызовами
+    env = Env([call("make_plan"), *[AIMessage(content="Я подумаю")] * 3])
+    final = env.run("x")
+    assert code(final) == "agent_incomplete"
+    assert final.error is not None
+    assert "make_plan, nudge, nudge" in final.error.message
     assert env.services.decks == {}
+
+
+def test_agent_asking_confirmation_each_step_is_led_to_save() -> None:
+    # как mistral-small в трейсе: после каждого инструмента — вопрос вместо следующего шага
+    script = [
+        call("make_plan"),
+        AIMessage(content="Написать слайды по плану?"),
+        call("write_slides", numbers=[]),
+        AIMessage(content="Презентация готова. Сохранить?"),
+        call("review_presentation"),
+        AIMessage(content="Сохранить презентацию?"),
+        call("save_presentation"),
+        AIMessage(content="Готово"),
+    ]
+    env = Env(script, auto_save=False)
+    assert len(env.deck(env.run("Доклад на 3 слайда"))) == 3
+
+
+def test_ready_presentation_is_saved_when_agent_never_calls_save() -> None:
+    script = [
+        call("make_plan"),
+        call("write_slides", numbers=[]),
+        *[AIMessage(content="Сохранить?")] * 3,
+    ]
+    env = Env(script)
+    assert len(env.deck(env.run("Доклад на 3 слайда"))) == 3
+
+
+def test_agent_that_stops_after_plan_is_nudged_to_finish() -> None:
+    script = [
+        call("make_plan"),
+        AIMessage(content="План готов"),  # так останавливается слабая модель
+        call("write_slides", numbers=[]),
+        call("review_presentation"),
+        call("save_presentation"),
+        AIMessage(content="Готово"),
+    ]
+    env = Env(script)
+    assert len(env.deck(env.run("Доклад на 3 слайда"))) == 3
+    assert env.services.chat_steps.count("plan") == 1  # план не составляется заново
 
 
 def test_step_limit_stops_looping_agent() -> None:
@@ -167,8 +218,17 @@ class Ledger:
             raise BudgetExceededError("бюджет исчерпан")
         return self.left
 
-    def record_openai(self, ctx: RunContext, role: str, model: str, usage: Usage) -> None:
+    def record_openai(
+        self,
+        ctx: RunContext,
+        role: str,
+        model: str,
+        usage: Usage,
+        payload: Any = None,
+        output: Any = None,
+    ) -> None:
         self.recorded.append((role, model, usage))
+        self.traced = (payload, output)
 
 
 def test_agent_model_goes_to_models_with_fresh_jwt_and_budget_left() -> None:
@@ -200,6 +260,29 @@ def test_agent_model_goes_to_models_with_fresh_jwt_and_budget_left() -> None:
     assert ledger.recorded == [
         ("orchestrator", "m", Usage(tokens_in=7, tokens_out=3, cost_usd=Decimal("0.01")))
     ]
+
+
+def test_agent_call_input_and_answer_go_to_trace() -> None:
+    """В трейс — хвост истории агента и его ответ: видно, почему агент остановился."""
+    client = httpx.Client()
+    ledger = Ledger("0.15")
+    signer = ServiceTokenSigner("llm", private_key("llm"))
+    models_chat_model(ledger, signer, "http://models", http_client=client)(ctx(step="agent"))
+    assert isinstance(client.auth, ModelsCallAuth)
+    messages = [{"role": "user", "content": f"m{n}"} for n in range(6)]
+    request = httpx.Request(
+        "POST", "http://models/v1/chat/completions", json={"messages": messages}
+    )
+    flow = client.auth.auth_flow(request)
+    next(flow)
+    answer = {"role": "assistant", "content": "План готов", "tool_calls": []}
+    body = {"model": "m", "usage": {}, "choices": [{"message": answer, "finish_reason": "stop"}]}
+    with pytest.raises(StopIteration):
+        flow.send(httpx.Response(200, json=body))
+    payload, output = ledger.traced
+    assert payload["messages_total"] == 6
+    assert [m["content"] for m in payload["last"]] == ["m2", "m3", "m4", "m5"]
+    assert output == {"content": "План готов", "tool_calls": [], "finish_reason": "stop"}
 
 
 def test_agent_model_stops_before_request_when_budget_spent() -> None:

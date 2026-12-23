@@ -11,6 +11,8 @@ from html import escape
 
 from pptxgen_contracts.slides import Plan, PlanSlide
 
+from llm_engine.core.injection import strip_injections
+
 SOURCES_RULE = (
     "В поле sources укажи id чанков (атрибут id тега <chunk>), на которых основан текст "
     "слайда. Другие id указывать нельзя."
@@ -19,7 +21,7 @@ NO_SOURCES_RULE = "Поле sources оставь пустым: документ�
 
 
 def plan_messages(system: str, request: str, chunks_xml: str | None) -> list[dict[str, str]]:
-    user = f"<request>{escape(request, quote=False)}</request>"
+    user = f"<request>{escape(strip_injections(request), quote=False)}</request>"
     if chunks_xml:
         user += f"\n{chunks_xml}"
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -46,7 +48,7 @@ def slide_messages(
         f"<outline>\n{outline}\n</outline>\n"
         f'<slide_plan number="{index + 1}" layout="{slide.layout}">\n'
         f"{escape(slide.title, quote=False)}\n{points}\n</slide_plan>\n"
-        f"<request>{escape(request, quote=False)}</request>"
+        f"<request>{escape(strip_injections(request), quote=False)}</request>"
     )
     if chunks_xml is not None:
         user += f"\n{chunks_xml}"

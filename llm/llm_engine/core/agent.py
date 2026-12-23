@@ -28,6 +28,7 @@ from typing import Any
 
 import httpx
 from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from pptxgen_contracts import ServiceTokenSigner
 from pptxgen_contracts.engine_api import JobDocument
@@ -35,8 +36,9 @@ from pptxgen_contracts.gateway_api import SCOPE_MODELS
 from pptxgen_contracts.models_api import Usage
 
 from llm_engine.core.events import JobEvents
-from llm_engine.core.generation import Generator
+from llm_engine.core.generation import Generator, used_image_keys
 from llm_engine.core.graph import JobTimeoutError
+from llm_engine.core.injection import strip_injections
 from llm_engine.ports import RunContext, ServiceError
 
 ModelFactory = Callable[[RunContext], BaseChatModel]
@@ -54,16 +56,39 @@ class AgentWork:
     tool_calls: list[str] = field(default_factory=list)
 
 
+MAX_NUDGES = 8
+
+
+def next_step_hint(work: AgentWork) -> str:
+    """Напоминание агенту, остановившемуся до save_presentation: какой инструмент следующий."""
+    if work.plan is None:
+        return "Работа не закончена: плана нет. Вызови make_plan."
+    total = len(work.plan["slides"])
+    missing = [n for n in range(1, total + 1) if n - 1 not in work.slides]
+    if missing:
+        return (
+            f"Работа не закончена: не написаны слайды {missing}. Вызови write_slides с пустым "
+            "списком numbers, затем review_presentation и save_presentation."
+        )
+    return (
+        "Работа не закончена: все слайды написаны. Вызови review_presentation и save_presentation."
+    )
+
+
 class AgentEngine:
     def __init__(
         self,
         generator: Generator,
         model_factory: ModelFactory,
         recursion_limit: int = 100,
+        nudges: int = 2,
+        auto_save: bool = True,
     ) -> None:
         self.generator = generator
         self.model_factory = model_factory
         self.recursion_limit = recursion_limit
+        self.nudges = nudges  # напоминаний подряд без продвижения, после — агент сдался
+        self.auto_save = auto_save  # всё готово, а save не вызван — сохранить кодом
 
     def run(
         self,
@@ -91,18 +116,49 @@ class AgentEngine:
         agent = create_deep_agent(
             model=self.model_factory(ctx.at("agent")), tools=tools, system_prompt=prompt.text
         )
-        message = f"<request>{escape(request, quote=False)}</request>"
-        agent.invoke(
-            {"messages": [{"role": "user", "content": message}]},
-            {"recursion_limit": self.recursion_limit},
-        )
+        message = f"<request>{escape(strip_injections(request), quote=False)}</request>"
+        config: RunnableConfig = {"recursion_limit": self.recursion_limit}
+        state = agent.invoke({"messages": [{"role": "user", "content": message}]}, config)
+        # слабые модели после каждого шага спрашивают «Написать слайды?», «Сохранить?» и ждут
+        # ответа: напоминаем следующий шаг. Лимит — на напоминания подряд без продвижения,
+        # а не на все: агент, который движется по шагам, доводится до конца
+        last, idle = -1, 0
+        for _ in range(MAX_NUDGES):
+            if work.version is not None:
+                break
+            progress = sum(call != "nudge" for call in work.tool_calls)
+            idle = idle + 1 if progress == last else 1
+            if idle > self.nudges:
+                break
+            last = progress
+            self._guard(deadline)
+            work.tool_calls.append("nudge")
+            hint = {"role": "user", "content": next_step_hint(work)}
+            state = agent.invoke({"messages": [*state.get("messages", []), hint]}, config)
+        plan = work.plan
+        if work.version is None and self.auto_save and plan is not None and self._ready(work):
+            self._guard(deadline)
+            work.tool_calls.append("auto_save")  # видно в ошибке и в оценке agent vs graph
+            slides = [work.slides[i] for i in sorted(work.slides)]
+            try:
+                work.version = self.generator.finalize(ctx.at("save"), plan, slides, *target)
+            except ServiceError as error:
+                if error.code != "checks_failed":
+                    raise
         if work.version is None:
-            raise AgentIncompleteError("агент завершил работу, не сохранив презентацию")
+            calls = ", ".join(work.tool_calls) or "нет"
+            raise AgentIncompleteError(
+                f"агент завершил работу, не сохранив презентацию (вызовы: {calls})"
+            )
         return work.version, work
 
     @staticmethod
+    def _ready(work: AgentWork) -> bool:
+        return work.plan is not None and len(work.slides) == len(work.plan["slides"])
+
+    @staticmethod
     def _guard(deadline: float) -> None:
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:  # >=: часы Windows идут шагом ~15 мс
             raise JobTimeoutError("превышено время выполнения задачи")
 
     def _tools(
@@ -146,7 +202,10 @@ class AgentEngine:
                 if number - 1 in work.slides and not rewrite:
                     continue
                 self._guard(deadline)
-                item = generator.slide(ctx, work.plan, number - 1, request, scenario)
+                others = [s for i, s in work.slides.items() if i != number - 1]
+                item = generator.slide(
+                    ctx, work.plan, number - 1, request, scenario, used_image_keys(others)
+                )
                 work.slides[number - 1] = item
                 done.append(f"{number}. {item['spec']['title']}")
             left = total - len(work.slides)
@@ -213,6 +272,7 @@ class ModelsCallAuth(httpx.Auth):
         }
         token = self.signer.sign("models", self.ctx.owner_id, scope=[SCOPE_MODELS], context=context)
         request.headers["Authorization"] = f"Bearer {token}"
+        payload = _request_messages(request)
         response = yield request
         if response.status_code >= 400:
             return
@@ -226,7 +286,34 @@ class ModelsCallAuth(httpx.Auth):
             )
         except (ValueError, TypeError, AttributeError, ArithmeticError):
             return
-        self.gateway.record_openai(self.ctx, self.role, str(body.get("model", "")), spent)
+        self.gateway.record_openai(
+            self.ctx, self.role, str(body.get("model", "")), spent, payload, _answer(body)
+        )
+
+
+TRACE_MESSAGES = 4  # последние сообщения запроса в трейсе: системный промпт и история — лишнее
+
+
+def _request_messages(request: httpx.Request) -> Any:
+    """Хвост истории агента для трейса (маскирует трейсер)."""
+    try:
+        messages = json.loads(request.content).get("messages") or []
+    except (ValueError, AttributeError, httpx.RequestNotRead):
+        return None
+    return {"messages_total": len(messages), "last": messages[-TRACE_MESSAGES:]}
+
+
+def _answer(body: dict[str, Any]) -> Any:
+    """Ответ модели: текст и вызовы инструментов — видно, почему агент остановился."""
+    choices = body.get("choices") or []
+    if not choices:
+        return None
+    message = choices[0].get("message") or {}
+    return {
+        "content": message.get("content"),
+        "tool_calls": message.get("tool_calls") or [],
+        "finish_reason": choices[0].get("finish_reason"),
+    }
 
 
 def models_chat_model(

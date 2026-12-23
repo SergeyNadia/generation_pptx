@@ -210,9 +210,17 @@ class FakeServices:
             "elements": elements.model_dump(mode="json"),
         }
 
-    def _tool_find_image(self, ctx: RunContext, query: str) -> dict[str, Any]:
-        digest = hashlib.sha256(query.encode()).hexdigest()[:32]
-        key = f"images/{ctx.owner_id}/{digest}.png"
+    def _tool_find_image(
+        self, ctx: RunContext, query: str, exclude: list[str] | None = None
+    ) -> dict[str, Any]:
+        skip = set(exclude or [])
+        attempt = 0
+        while True:  # как банк: следующий кандидат, если картинка уже на другом слайде
+            digest = hashlib.sha256(f"{query}:{attempt}".encode()).hexdigest()[:32]
+            key = f"images/{ctx.owner_id}/{digest}.png"
+            if key not in skip:
+                break
+            attempt += 1
         self.files[key] = b"\x89PNG fake"
         return {"key": key, "media_type": "image/png", "width": 1, "height": 1}
 
@@ -292,7 +300,10 @@ class FakeServices:
             if op.op == "set_notes":
                 deck[op.slide - 1]["notes"] = op.notes
             elif op.op == "replace_text":
-                for slide in deck:
+                slide = deck[op.slide - 1]
+                if not op.find:  # весь текст фигуры: в фейке — основной текст слайда
+                    slide["texts"] = op.replace.split("\n")
+                else:
                     slide["title"] = slide["title"].replace(op.find, op.replace)
                     slide["texts"] = [t.replace(op.find, op.replace) for t in slide["texts"]]
             elif op.op == "delete_slide":

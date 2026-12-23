@@ -83,6 +83,8 @@ class _Builder:
             count = max(int(schema.get("minItems", 0)), 1)
             if name == "slides" and self.hints.slides:
                 count = max(count, self.hints.slides)
+            if name == "bullets":  # промпт slide-writer просит 3–6 тезисов
+                count = max(count, 3)
             count = min(count, int(schema.get("maxItems", count)))
             item_schema = schema.get("items", {})
             return [self.build(item_schema, name, i + 1, depth + 1) for i in range(count)]
