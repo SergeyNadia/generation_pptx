@@ -6,8 +6,17 @@ set -e
 
 mkdir -p /tmp/clamav
 
+# Хватает файла любого вида: сразу после загрузки freshclam кладёт только *.cvd, а *.cld
+# появляются после обновлений. `ls *.cvd *.cld` давал ошибку, если нет хотя бы одного вида.
+has_signatures() {
+  for file in "${CLAMAV_DB_DIR:-/var/lib/clamav}"/*.cvd "${CLAMAV_DB_DIR:-/var/lib/clamav}"/*.cld; do
+    if [ -s "$file" ]; then return 0; fi
+  done
+  return 1
+}
+
 if [ "${ANTIVIRUS_MODE:-clamav}" = "clamav" ]; then
-  if ls /var/lib/clamav/*.cvd /var/lib/clamav/*.cld >/dev/null 2>&1; then
+  if has_signatures; then
     clamd -c /etc/clamav/clamd.conf
   else
     echo "ClamAV: нет баз сигнатур в образе — scan_file будет отказывать." >&2

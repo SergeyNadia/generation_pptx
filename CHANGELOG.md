@@ -65,6 +65,8 @@
   backend.
 
 ### Исправлено
+- mcp unhealthy при `ANTIVIRUS_MODE=clamav` (CI, задание stack): entrypoint считал, что баз
+  ClamAV нет, если в образе были только `*.cvd` без `*.cld`, и не запускал clamd.
 - CI, pip-audit: новые уязвимости orjson 3.13.0 (PYSEC-2026-4403…4406) и pillow 13.0.0
   (CVE-2026-137940) без исправленных версий. Уязвимый код у нас не вызывается — принятый риск
   (docs/security.md, LLM03), условия проверяет `tests/config/test_accepted_vulns.py`. Аудит
