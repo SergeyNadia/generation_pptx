@@ -41,6 +41,10 @@ CHART_TYPES = {
     "pie": XL_CHART_TYPE.PIE,
 }
 PRESET = {"appear": ("1", None), "fade": ("10", "fade")}
+TABLE_ROW_MAX = Emu(640_080)  # 0,7" — строка таблицы, если места хватает
+TEXT_SHARE = 0.5  # доля ширины под текст рядом с картинкой, таблицей или диаграммой
+MARK_INDENT = 228_600  # отступ маркера в надписи, EMU (0,25")
+_AFTER_BULLET = {qn("a:tabLst"), qn("a:defRPr"), qn("a:extLst")}
 P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 
 
@@ -87,9 +91,10 @@ def add_spec_slide(prs: Any, item: BuiltSlide, number: int, warnings: list[str])
     visual = spec.table is not None or spec.chart is not None or item.image is not None
     if spec.image_query and item.image is None:
         warnings.append(f"слайд {number}: картинка не найдена")
-    if spec.layout == "title":
+    subtitle_only = len(spec.bullets) <= 1 and not visual  # у title и section — один подзаголовок
+    if spec.layout == "title" and subtitle_only:
         key = "title"
-    elif spec.layout == "section":
+    elif spec.layout == "section" and subtitle_only:
         key = "section"
     elif visual:
         key = "title_only"
@@ -121,10 +126,11 @@ def add_spec_slide(prs: Any, item: BuiltSlide, number: int, warnings: list[str])
                 animated.append(placeholder)
     else:  # title_only: свои фигуры в области содержимого
         if spec.bullets:
-            text_width = int(width * 0.4)
+            text_width = int(width * TEXT_SHARE)
             box = slide.shapes.add_textbox(left, top, text_width, height)
             box.text_frame.word_wrap = True
             _fill(box.text_frame, spec.bullets)
+            _bullet_marks(box.text_frame)
             animated.append(box)
             left, width = left + text_width + Emu(150_000), width - text_width - Emu(150_000)
         shape = _visual(slide, spec, item.image, (left, top, width, height), warnings, number)
@@ -161,6 +167,24 @@ def _fill(frame: Any, bullets: Sequence[Bullet]) -> None:
             run.font.size = Pt(max(size.pt - 2 * bullet.level, 12))
 
 
+def _bullet_marks(frame: Any) -> None:
+    """Маркеры «•» в надписи: у textbox их нет, а у плейсхолдера содержимого они из макета."""
+    for paragraph in frame.paragraphs:
+        ppr = paragraph._p.get_or_add_pPr()
+        level = paragraph.level
+        ppr.set("marL", str(MARK_INDENT * (level + 1)))
+        ppr.set("indent", str(-MARK_INDENT))
+        for tag in ("a:buNone", "a:buAutoNum", "a:buChar"):
+            for old in ppr.findall(qn(tag)):
+                ppr.remove(old)
+        mark = ppr.makeelement(qn("a:buChar"), {"char": "•" if level == 0 else "–"})
+        after = next((c for c in ppr if c.tag in _AFTER_BULLET), None)  # порядок схемы a:pPr
+        if after is None:
+            ppr.append(mark)
+        else:
+            after.addprevious(mark)
+
+
 def _visual(
     slide: Any,
     spec: SlideSpec,
@@ -173,9 +197,9 @@ def _visual(
     if spec.table is not None:
         table = spec.table
         rows, cols = len(table.rows) + 1, len(table.columns)
-        row_height = min(Emu(370_840), height // rows)
+        row_height = min(TABLE_ROW_MAX, height // rows)  # малую таблицу не сжимаем в полоску
         frame = slide.shapes.add_table(rows, cols, left, top, width, row_height * rows)
-        size = Pt(14 if rows <= 8 else 11)
+        size = Pt(16 if rows <= 4 and cols <= 2 else 14 if rows <= 8 else 11)  # столбец ~4 см
         for c, name in enumerate(table.columns):
             _cell(frame.table.cell(0, c), name, size)
         for r, row in enumerate(table.rows, start=1):

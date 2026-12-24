@@ -19,7 +19,7 @@ from langgraph.graph import END, START, StateGraph
 from pptxgen_contracts.engine_api import JobDocument
 
 from llm_engine.core.events import JobEvents
-from llm_engine.core.generation import Generator
+from llm_engine.core.generation import Generator, used_image_keys
 from llm_engine.ports import RunContext
 
 
@@ -63,7 +63,7 @@ def build_graph(
 
     def guarded(node: Callable[[GenerationState], dict[str, Any]]) -> Callable[..., Any]:
         def run(state: GenerationState) -> dict[str, Any]:
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:  # >=: часы Windows идут шагом ~15 мс
                 raise JobTimeoutError("превышено время выполнения задачи")
             if node.__name__ == "slide":
                 events.stage(f"slide:{len(state.get('slides', [])) + 1}")
@@ -92,7 +92,14 @@ def build_graph(
     def slide(state: GenerationState) -> dict[str, Any]:
         slides = list(state.get("slides", []))
         ctx = context_of(state, "slide")
-        item = generator.slide(ctx, state["plan"], len(slides), state["request"], state["scenario"])
+        item = generator.slide(
+            ctx,
+            state["plan"],
+            len(slides),
+            state["request"],
+            state["scenario"],
+            used_image_keys(slides),
+        )
         return {"slides": [*slides, item]}
 
     def build(state: GenerationState) -> dict[str, Any]:

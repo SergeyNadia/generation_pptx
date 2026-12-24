@@ -121,6 +121,19 @@ def test_worker_does_not_need_user_jwt_secret() -> None:
     assert "JWT_SECRET" not in worker.check_secrets(issues_tokens=False)
 
 
+def test_worker_ignores_s3_placeholders_in_prod() -> None:
+    """Воркеру S3_* не передаются (compose): заглушки по умолчанию не мешают старту в prod."""
+    worker = Settings(
+        env="prod",
+        jwt_secret=SecretStr(""),
+        service_jwt_private_key=KEY,
+        app_db_password=SecretStr("x" * 32),
+        s3_access_key=SecretStr("change-me"),
+        s3_secret_key=SecretStr("change-me"),
+    )
+    assert worker.check_secrets(issues_tokens=False) == []
+
+
 def test_empty_jwt_secret_refused_everywhere() -> None:
     with pytest.raises(RuntimeError, match="JWT_SECRET"):
         Settings(env="dev", jwt_secret=SecretStr("")).check_secrets()

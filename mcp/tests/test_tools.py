@@ -1,8 +1,10 @@
 """Этап 4: инструменты mcp — антивирус, рендер, банк картинок (SSRF), таймауты процессов."""
 
+import hashlib
 import io
 import os
 import shutil
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -26,6 +28,7 @@ EICAR = bytes.fromhex(
 CLAMD_SOCKET = os.environ.get("TEST_CLAMD_SOCKET", "/tmp/clamtest/clamd.sock")
 needs_clamd = pytest.mark.skipif(not Path(CLAMD_SOCKET).exists(), reason="нет clamd")
 needs_soffice = pytest.mark.skipif(shutil.which("soffice") is None, reason="нет LibreOffice")
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="только Linux: sh, killpg, AF_UNIX")
 
 
 # ---------------------------------------------------------------- антивирус
@@ -44,6 +47,7 @@ def test_clamd_detects_eicar_and_passes_clean() -> None:
     assert scanner.scan(big)["verdict"] == "infected"
 
 
+@posix_only
 def test_clamd_unavailable_fails_closed(tmp_path: Path) -> None:
     scanner = ClamdScanner(str(tmp_path / "missing.sock"), timeout_s=1)
     assert not scanner.ping()
@@ -51,6 +55,7 @@ def test_clamd_unavailable_fails_closed(tmp_path: Path) -> None:
         scanner.scan(b"data")
 
 
+@posix_only
 async def test_scan_tool_errors_are_reported_not_crashing(tmp_path: Path) -> None:
     storage = MemoryStorage()
     storage.objects["uploads/u/j/a.pdf"] = b"%PDF"
@@ -71,6 +76,7 @@ async def test_scan_tool_signature_mode() -> None:
 # ---------------------------------------------------------------- таймауты процессов
 
 
+@posix_only
 def test_timeout_kills_whole_process_group(tmp_path: Path) -> None:
     marker = tmp_path / "child.pid"
     script = f"sleep 60 & echo $! > {marker}; wait"
@@ -93,6 +99,7 @@ def process_running(pid: int) -> bool:
     return "Z" not in state.split()[1:2]
 
 
+@posix_only
 def test_subprocess_env_has_no_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QDRANT_API_KEY", "super-secret")
     result = run_limited(["sh", "-c", "env"], timeout_s=5, cwd=tmp_path)
@@ -298,3 +305,19 @@ async def test_find_skips_bad_candidates() -> None:
     )
     found = await images.find("кофе")
     assert (found.media_type, found.extension) == ("image/jpeg", ".jpg")
+
+
+async def test_find_skips_images_used_on_other_slides() -> None:
+    first, second = png(), jpeg()
+    images = bank(
+        {
+            "https://api.unsplash.com/search/photos": search_result(
+                "https://images.unsplash.com/first", "https://images.unsplash.com/second"
+            ),
+            "https://images.unsplash.com/first": image(first, "image/png"),
+            "https://images.unsplash.com/second": image(second, "image/jpeg"),
+        }
+    )
+    assert (await images.find("city skyline")).data == first
+    used = frozenset({hashlib.sha256(first).hexdigest()[:32]})
+    assert (await images.find("city skyline", used)).data == second

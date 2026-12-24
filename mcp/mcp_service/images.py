@@ -9,6 +9,7 @@
 снижен списком разрешённых хостов банка картинок.
 """
 
+import hashlib
 import io
 import ipaddress
 import socket
@@ -35,6 +36,9 @@ class ImageBankError(RuntimeError):
 def resolve_host(host: str) -> list[str]:
     infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     return sorted({str(info[4][0]) for info in infos})
+
+
+PER_PAGE = 10  # запас кандидатов: часть отсеивают проверки и исключения
 
 
 @dataclass
@@ -116,11 +120,12 @@ class ImageBank:
     async def search(self, query: str) -> list[dict[str, str]]:
         provider = self.config.provider
         base = (self.config.api_url or API_URLS.get(provider, "")).rstrip("/")
+        params = f"per_page={PER_PAGE}&orientation=landscape&query={_q(query)}"
         if provider == "unsplash":
-            url = f"{base}/search/photos?per_page=5&orientation=landscape&query={_q(query)}"
+            url = f"{base}/search/photos?{params}"
             headers = {"Authorization": f"Client-ID {self.config.api_key}"}
         elif provider == "pexels":
-            url = f"{base}/v1/search?per_page=5&orientation=landscape&query={_q(query)}"
+            url = f"{base}/v1/search?{params}"
             headers = {"Authorization": self.config.api_key}
         else:
             raise ImageBankError(f"неизвестный банк картинок {provider!r}")
@@ -166,7 +171,8 @@ class ImageBank:
             raise ImageBankError(f"содержимое {image_format} не совпадает с {media_type}")
         return width, height, image_format
 
-    async def find(self, query: str) -> FoundImage:
+    async def find(self, query: str, skip: frozenset[str] = frozenset()) -> FoundImage:
+        """Первый годный кандидат; skip — дайджесты (sha256[:32]) картинок других слайдов."""
         problems: list[str] = []
         for candidate in await self.search(query):
             try:
@@ -174,6 +180,9 @@ class ImageBank:
                 width, height, image_format = self.validate(data, media_type)
             except ImageBankError as error:
                 problems.append(str(error))
+                continue
+            if hashlib.sha256(data).hexdigest()[:32] in skip:
+                problems.append("уже есть на другом слайде")
                 continue
             return FoundImage(
                 data,

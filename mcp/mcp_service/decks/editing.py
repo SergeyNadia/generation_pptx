@@ -22,7 +22,7 @@ from typing import Any
 
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
-from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.opc.oxml import serialize_part_xml
 from pptx.oxml.ns import qn
@@ -46,6 +46,16 @@ from mcp_service.decks.builder import CHART_TYPES, BuiltSlide, add_spec_slide
 
 ImageFetcher = Callable[[str], bytes | None]
 CONTENT_OPS = (ReplaceText, SetNotes, ReplaceImage, UpdateTable, UpdateChart, DeleteSlide)
+ROLES = {  # роль текстовой фигуры для Editor-агента: куда писать заголовок, куда основной текст
+    PP_PLACEHOLDER.TITLE: "title",
+    PP_PLACEHOLDER.CENTER_TITLE: "title",
+    PP_PLACEHOLDER.VERTICAL_TITLE: "title",
+    PP_PLACEHOLDER.SUBTITLE: "subtitle",
+    PP_PLACEHOLDER.BODY: "body",
+    PP_PLACEHOLDER.OBJECT: "body",
+    PP_PLACEHOLDER.VERTICAL_BODY: "body",
+    PP_PLACEHOLDER.VERTICAL_OBJECT: "body",
+}
 
 
 class EditError(ValueError):
@@ -80,15 +90,31 @@ def slide_map(prs: Any) -> list[SlideInfo]:
     return [SlideInfo(s.slide_id, str(s.part.partname), slide_digest(s)) for s in prs.slides]
 
 
+def shape_role(shape: Any) -> str | None:
+    """title / subtitle / body — для плейсхолдеров с текстом, text — для надписи, иначе None."""
+    if not shape.has_text_frame:
+        return None
+    if not shape.is_placeholder:
+        return "text"
+    return ROLES.get(shape.placeholder_format.type)
+
+
 def structure(data: bytes) -> list[dict[str, Any]]:
-    """Что видит Editor-агент: слайды, фигуры (имя, id, тип, текст), таблицы, диаграммы."""
+    """Что видит Editor-агент: слайды, фигуры (имя, id, роль, текст), таблицы, диаграммы.
+
+    Пустые текстовые фигуры тоже попадают в структуру (text = ""): иначе агент не видит пустой
+    плейсхолдер основного текста и дописывает текст в заголовок.
+    """
     prs = Presentation(io.BytesIO(data))
     result = []
     for number, slide in enumerate(prs.slides, start=1):
         shapes = []
         for shape in slide.shapes:
             item: dict[str, Any] = {"name": shape.name, "id": shape.shape_id}
-            if shape.has_text_frame and shape.text_frame.text.strip():
+            role = shape_role(shape)
+            if role is not None:
+                item["role"] = role
+            if shape.has_text_frame:
                 item["text"] = shape.text_frame.text[:500]
             if shape.has_table:
                 table = shape.table
@@ -111,6 +137,32 @@ def structure(data: bytes) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------- применение
+
+
+def set_text(frame: Any, text: str) -> None:
+    """Заменить весь текст рамки: строка — абзац, формат первого абзаца и фрагмента сохраняется."""
+    paragraphs = frame.paragraphs
+    first = paragraphs[0]._p
+    runs = paragraphs[0].runs
+    rpr = runs[0]._r.rPr if runs else None
+    font = copy.deepcopy(rpr) if rpr is not None else None
+    for paragraph in paragraphs[1:]:
+        paragraph._p.getparent().remove(paragraph._p)
+    for child in list(first):
+        if child.tag not in (qn("a:pPr"), qn("a:endParaRPr")):
+            first.remove(child)
+    template = copy.deepcopy(first)
+    previous = first
+    for index, line in enumerate(text.replace("\r\n", "\n").split("\n")):
+        element = first if index == 0 else copy.deepcopy(template)
+        if index:
+            previous.addnext(element)
+            previous = element
+        if line:
+            run = element.add_r()
+            run.text = line
+            if font is not None:
+                run.insert(0, copy.deepcopy(font))
 
 
 class Editor:
@@ -174,6 +226,12 @@ class Editor:
 
     def _replace_text(self, op: ReplaceText) -> None:
         slide = self._slide(op.slide)
+        if not op.find:  # весь текст фигуры (схема требует shape)
+            shape = self._shape(slide, str(op.shape), op.slide)
+            if not shape.has_text_frame:
+                raise EditError(f"у фигуры {op.shape!r} на слайде {op.slide} нет текста")
+            set_text(shape.text_frame, op.replace)
+            return
         shapes = [self._shape(slide, op.shape, op.slide)] if op.shape else list(slide.shapes)
         count = 0
         for shape in shapes:

@@ -119,6 +119,7 @@ class MemoryRepository:
 
     def list_jobs(self, owner_id: str, limit: int = 50) -> list[JobRecord]:
         own = [j for j in self.jobs.values() if j.owner_id == owner_id]
+        own.reverse()  # равный created_at (часы Windows ~15 мс): позже созданный — первым
         return sorted(own, key=lambda j: j.created_at, reverse=True)[:limit]
 
     def update_job(self, owner_id: str, job_id: uuid.UUID, /, **changes: Any) -> JobRecord:
@@ -215,6 +216,7 @@ class MemoryRepository:
 
     def list_presentations(self, owner_id: str, limit: int = 50) -> list[PresentationRecord]:
         own = [p for p in self.presentations.values() if p.owner_id == owner_id]
+        own.reverse()  # равный created_at (часы Windows ~15 мс): позже созданный — первым
         return sorted(own, key=lambda p: p.created_at, reverse=True)[:limit]
 
     def add_version(

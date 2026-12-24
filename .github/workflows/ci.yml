@@ -121,12 +121,24 @@ jobs:
         run: |
           uv export --all-packages --frozen --no-hashes --no-emit-workspace --no-dev > /tmp/req-lock.txt
           grep -v -E "^(torch|torchvision)==" mcp/requirements-docling.txt > /tmp/req-docling.txt
+          # Принятые риски: исправленных версий нет, уязвимый код не вызывается. Обоснование —
+          # docs/security.md (LLM03), условия проверяет tests/config/test_accepted_vulns.py.
+          # Вышло исправление — обновить пакет и убрать строку.
+          ignore=(
+            --ignore-vuln PYSEC-2026-2447  # diskcache: только venv оценки
+            --ignore-vuln PYSEC-2026-4403  # orjson: только образ llm и venv оценки
+            --ignore-vuln PYSEC-2026-4404  # orjson
+            --ignore-vuln PYSEC-2026-4405  # orjson
+            --ignore-vuln PYSEC-2026-4406  # orjson
+            --ignore-vuln CVE-2026-137940  # pillow: ImageMath
+          )
+          status=0
           for req in /tmp/req-lock.txt /tmp/req-docling.txt llm/requirements-eval.txt; do
-            # PYSEC-2026-2447 (diskcache, исправления нет): только в venv оценки, кэш не доступен
-            # извне — принятый риск, см. docs/security.md (LLM03)
+            echo "== $req"
             uvx "pip-audit==${PIP_AUDIT_VERSION}" -r "$req" --no-deps --disable-pip \
-              --progress-spinner off --ignore-vuln PYSEC-2026-2447
+              --progress-spinner off "${ignore[@]}" || status=1
           done
+          exit "$status"
       - uses: actions/setup-node@v7
         with:
           node-version: 22

@@ -100,11 +100,10 @@ class Settings(BaseSettings):
         )
 
     def weak_secrets(self, issues_tokens: bool = True) -> list[str]:
-        secrets = {
-            "APP_DB_PASSWORD": self.app_db_password,
-            "S3_ACCESS_KEY": self.s3_access_key,
-            "S3_SECRET_KEY": self.s3_secret_key,
-        }
+        secrets = {"APP_DB_PASSWORD": self.app_db_password}
+        if issues_tokens:  # API (backend); воркеру S3 не передаётся — его заглушки не в счёт
+            secrets["S3_ACCESS_KEY"] = self.s3_access_key
+            secrets["S3_SECRET_KEY"] = self.s3_secret_key
         weak = [name for name, value in secrets.items() if _is_placeholder(value)]
         jwt_value = self.jwt_secret.get_secret_value()
         if issues_tokens and (

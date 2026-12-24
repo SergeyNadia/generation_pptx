@@ -19,6 +19,7 @@ from html import escape
 from pptxgen_contracts.gateway_api import SearchHit
 from pptxgen_contracts.models_api import VectorKind
 
+from llm_engine.core.injection import strip_injections
 from llm_engine.ports import RunContext, Services
 
 TAG_OVERHEAD_TOKENS = 30  # тег, атрибуты и перевод строки на один чанк
@@ -61,7 +62,9 @@ class SlideContext:
                 "page": ",".join(str(p) for p in chunk.pages),
             }
             rendered = " ".join(f'{k}="{escape(v, quote=True)}"' for k, v in attrs.items() if v)
-            lines.append(f"  <chunk {rendered}>{escape(chunk.text, quote=False)}</chunk>")
+            lines.append(
+                f"  <chunk {rendered}>{escape(strip_injections(chunk.text), quote=False)}</chunk>"
+            )
         lines.append("</chunks>")
         return "\n".join(lines)
 

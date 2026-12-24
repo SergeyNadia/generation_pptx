@@ -17,16 +17,21 @@ PYPROJECTS = [
 
 
 def version() -> str:
-    return str(tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"])
+    return str(
+        tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    )
 
 
 def test_single_version_everywhere() -> None:
     expected = version()
     assert re.fullmatch(r"\d+\.\d+\.\d+", expected)
     for path in PYPROJECTS:
-        assert tomllib.loads((ROOT / path).read_text())["project"]["version"] == expected, path
-    package = json.loads((ROOT / "frontend/package.json").read_text())
-    lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
+        assert (
+            tomllib.loads((ROOT / path).read_text(encoding="utf-8"))["project"]["version"]
+            == expected
+        ), path
+    package = json.loads((ROOT / "frontend/package.json").read_text(encoding="utf-8"))
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text(encoding="utf-8"))
     assert package["version"] == lock["version"] == expected
 
 

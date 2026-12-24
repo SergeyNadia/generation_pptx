@@ -149,11 +149,20 @@ class Gateway:
                     output, answer.usage, None, prompt, metadata)  # fmt: skip
         return answer
 
-    def record_openai(self, ctx: RunContext, role: str, model: str, usage: Usage) -> None:
-        """Расход вызова через OpenAI-совместимый вход models (Deep Agent, RAGAS, DeepEval)."""
+    def record_openai(
+        self,
+        ctx: RunContext,
+        role: str,
+        model: str,
+        usage: Usage,
+        payload: Any = None,
+        output: Any = None,
+    ) -> None:
+        """Расход вызова через OpenAI-совместимый вход models (Deep Agent, RAGAS, DeepEval);
+        payload и output (хвост истории и ответ агента) — в трейс, маскирует трейсер."""
         self._log(ctx, role, model, "chat_completions", usage, "ok", 0, None)
-        self._trace(ctx, f"{role}:{ctx.step or 'agent'}", "generation", model, None, None, usage,
-                    None)  # fmt: skip
+        self._trace(ctx, f"{role}:{ctx.step or 'agent'}", "generation", model, payload, output,
+                    usage, None)  # fmt: skip
 
     def budget_left(self, ctx: RunContext) -> Decimal:
         return self._left(ctx)

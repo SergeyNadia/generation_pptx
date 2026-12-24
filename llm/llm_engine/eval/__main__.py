@@ -174,6 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     prompts = sub.add_parser("prompts", help="встроенные промпты → Langfuse")
     prompts.add_argument("action", choices=("push", "list"))
     prompts.add_argument("--mode", choices=("fake", "stack"), default="stack")
+    prompts.add_argument(
+        "--update",
+        action="store_true",
+        help="push: если встроенный текст изменился — новая версия с меткой production",
+    )
     fix = sub.add_parser("autofix", help="исправить промпт по провалам датасета")
     common_args(fix)
     fix.add_argument("--prompt", choices=FIXABLE, required=True)
@@ -239,14 +244,15 @@ def prompts_command(args: argparse.Namespace) -> int:
             print(f"{spec.name}: переменные {sorted(spec.variables)}, инварианты {spec.invariants}")
             continue
         current = setup.hub.get_prompt(spec.name, "production")
-        if current.found:
-            print(f"{spec.name}: уже есть, версия {current.version}")
+        if current.found and (current.text == spec.text or not args.update):
+            same = "совпадает" if current.text == spec.text else "отличается (нужен --update)"
+            print(f"{spec.name}: уже есть, версия {current.version}, текст {same}")
             continue
         config = {"invariants": list(spec.invariants), "source": "bundled"}
         version = setup.hub.create_prompt(
             spec.name, spec.text, ["production"], config, "встроенный текст из llm"
         )
-        print(f"{spec.name}: создан, версия {version}")
+        print(f"{spec.name}: {'обновлён' if current.found else 'создан'}, версия {version}")
     return 0
 
 

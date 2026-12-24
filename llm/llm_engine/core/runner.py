@@ -87,6 +87,8 @@ class JobRunner:
             code = error_code(error)
             if code == "internal_error":
                 log.exception("задача %s: внутренняя ошибка", ctx.job_id)
+            else:
+                log.warning("задача %s (run %s): %s — %s", ctx.job_id, ctx.run_id, code, error)
             final = JobEvent(
                 type="error",
                 error=JobError(code=code, message=error_message(code, error)),

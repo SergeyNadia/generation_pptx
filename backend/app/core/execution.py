@@ -222,6 +222,7 @@ class JobExecutor:
         return presentation.id
 
     def _fail(self, job: JobRecord, error: str, **changes: Any) -> JobRecord:
+        log.warning("задача %s: failed — %s", job.id, error[:300])
         return self.repo.update_job(
             job.owner_id,
             job.id,

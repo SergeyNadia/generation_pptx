@@ -17,8 +17,10 @@ import sys
 from datetime import UTC, datetime
 from types import FrameType
 
+from app.adapters.sql_repository import SqlRepository
+from app.core.execution import JobExecutor
 from app.core.queue import QueuedJob, Worker
-from app.main import production_container, startup
+from app.main import make_llm, startup
 from app.settings import Settings
 
 log = logging.getLogger("pptxgen.worker")
@@ -31,13 +33,16 @@ def main() -> int:
     if not settings.redis_url.get_secret_value():
         print("REDIS_URL не задан: воркеру нечего слушать", file=sys.stderr)
         return 2
-    resources = startup(settings)
-    if resources.queue is None:
-        raise RuntimeError("очередь не создана")
-    container = production_container(settings, resources)
+    # S3 воркеру не нужен и недоступен: он не в сети storage
+    # (check_stack: worker -> seaweedfs закрыт)
+    resources = startup(settings, with_files=False)
+    if resources.queue is None or resources.engine is None:
+        raise RuntimeError("очередь или база не созданы")
+    repo = SqlRepository(resources.engine)
+    llm = make_llm(settings)
 
     def fail(job: QueuedJob, reason: str) -> None:
-        container.repo.update_job(
+        repo.update_job(
             job.owner_id,
             job.job_id,
             status="failed",
@@ -46,7 +51,13 @@ def main() -> int:
         )
 
     consumer = f"{socket.gethostname()}-{os.getpid()}"
-    executor = container.executor(retry_transient=True)  # llm занят — повтор, а не failed
+    executor = JobExecutor(  # те же аргументы, что Container.executor
+        repo,
+        llm,
+        settings.budget_usd,
+        settings.core_engine,
+        retry_transient=True,  # llm занят — повтор, а не failed
+    )
     worker = Worker(
         resources.queue,
         executor.run,
@@ -62,7 +73,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     worker.serve()
-    close = getattr(container.llm, "close", None)
+    close = getattr(llm, "close", None)
     if callable(close):
         close()
     return 0

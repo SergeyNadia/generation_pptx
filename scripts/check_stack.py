@@ -187,6 +187,14 @@ def run(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
 
 
+def docker_desktop() -> bool:
+    """Docker Desktop (Windows, macOS) пускает контейнеры в интернет через свой сетевой стек
+    и не выполняет `enable_ip_masquerade: false` у сети front: выход frontend и backend наружу
+    там не закрыть средствами compose. На Linux (CI, сервер) опция работает."""
+    result = run(["docker", "info", "--format", "{{.OperatingSystem}}"])
+    return "docker desktop" in result.stdout.lower()
+
+
 def compose_ps() -> list[dict[str, str]]:
     result = run(["docker", "compose", "ps", "--all", "--format", "json"])
     if result.returncode != 0:
@@ -374,18 +382,24 @@ def main() -> int:
         return 1
 
     print("\n== Сети (матрица доступа 3.5)")
+    desktop = docker_desktop()
     for probe in PROBES:
         is_open = probe_open(probe)
         good = is_open == probe.expect_open
         expected = "открыт" if probe.expect_open else "закрыт"
         actual = "открыт" if is_open else "закрыт"
+        note = ""
+        # выход в интернет из сети front: на Docker Desktop не закрывается (см. docker_desktop)
+        soft = desktop and (probe.host, probe.port) == INTERNET and not probe.expect_open
         if good:
             mark = "OK"
-        elif probe.hard:
+        elif probe.hard and not soft:
             mark, failures = "FAIL", failures + 1
         else:
             mark, warnings = "WARN", warnings + 1
-        print(f"  [{mark}] {probe.label}: {actual} (ожидалось: {expected})")
+            if soft:
+                note = " — Docker Desktop не закрывает выход сети front; на Linux — ошибка"
+        print(f"  [{mark}] {probe.label}: {actual} (ожидалось: {expected}){note}")
 
     print("\n== Балансировщики (замечания п. 5–6)")
     for source, url, upstream in BALANCERS:

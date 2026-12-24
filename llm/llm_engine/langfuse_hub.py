@@ -253,7 +253,14 @@ class LangfuseHub:
                 )
             self.client.flush()
 
-        send()
+        try:
+            send()
+        except Exception as error:  # отказ Langfuse не должен срывать прогон оценки
+            status = getattr(error, "status_code", None)
+            log.warning(
+                "langfuse dataset %s не загружен: %s %s", name, type(error).__name__, status
+            )
+            return 0
         return len(items)
 
     def get_dataset(self, name: str) -> list[dict[str, Any]]:

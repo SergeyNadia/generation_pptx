@@ -186,3 +186,22 @@ def test_response_json_schema_is_strict(model: Any) -> None:
     text = json.dumps(schema, ensure_ascii=False)
     assert '"additionalProperties": false' in text
     TypeAdapter(dict[str, Any]).validate_python(schema)
+
+
+def test_replace_text_empty_find_needs_shape() -> None:
+    whole = EditPlan.model_validate(
+        {
+            "operations": [
+                {"op": "replace_text", "slide": 1, "shape": "Body 2", "find": "", "replace": "a"}
+            ]
+        }
+    )
+    assert whole.operations[0].find == ""
+    with pytest.raises(ValidationError, match="укажите shape"):
+        EditPlan.model_validate(
+            {"operations": [{"op": "replace_text", "slide": 1, "find": "", "replace": "a"}]}
+        )
+    with pytest.raises(ValidationError):  # find обязателен: модель не может его пропустить
+        EditPlan.model_validate(
+            {"operations": [{"op": "replace_text", "slide": 1, "replace": "a"}]}
+        )

@@ -72,14 +72,21 @@ def make_filestore(settings: Settings) -> S3FileStore:
     )
 
 
-def startup(settings: Settings, attempts: int = 30, delay_s: float = 2.0) -> Resources:
-    """Миграции, бакет, очередь. Повторяет попытки, пока зависимости поднимаются."""
+def startup(
+    settings: Settings, attempts: int = 30, delay_s: float = 2.0, *, with_files: bool = True
+) -> Resources:
+    """Миграции, бакет, очередь. Повторяет попытки, пока зависимости поднимаются.
+
+    with_files=False — без SeaweedFS: воркер не входит в сеть storage (матрица доступа),
+    файлов не читает и не пишет, итог задачи пишет только в базу app."""
     for attempt in range(1, attempts + 1):
         try:
             engine = make_engine(settings)
             upgrade(engine)
-            filestore = make_filestore(settings)
-            filestore.ensure_bucket()
+            filestore: S3FileStore | None = None
+            if with_files:
+                filestore = make_filestore(settings)
+                filestore.ensure_bucket()
         except Exception as error:
             if attempt == attempts:
                 raise
@@ -96,8 +103,10 @@ def startup(settings: Settings, attempts: int = 30, delay_s: float = 2.0) -> Res
     raise RuntimeError("недостижимо")
 
 
-def _resources(engine: Engine, filestore: S3FileStore) -> Resources:
-    checks: dict[str, HealthCheck] = {"postgres": lambda: ping(engine), "s3": filestore.ping}
+def _resources(engine: Engine, filestore: S3FileStore | None) -> Resources:
+    checks: dict[str, HealthCheck] = {"postgres": lambda: ping(engine)}
+    if filestore is not None:
+        checks["s3"] = filestore.ping
     return Resources(engine=engine, filestore=filestore, checks=checks)
 
 

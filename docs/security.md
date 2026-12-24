@@ -96,10 +96,23 @@ llm — backend и worker, models и mcp — только llm, `/internal/authz/
 при сборке образа, в работе `HF_HUB_OFFLINE=1`; лицензия ColBERT проверена (Apache-2.0);
 в CI — gitleaks, аудит Python- и npm-зависимостей и сканер образов (задание `security`).
 
+**Принятые риски** (на 24.12.2026 исправленных версий нет; исключения — в шаге pip-audit в
+`.github/workflows/ci.yml`; вышло исправление — обновить пакет и убрать исключение):
+
+| Уязвимость | Пакет | Почему не затрагивает нас |
+|---|---|---|
+| PYSEC-2026-2447 | diskcache 5.6.3 | только venv оценки, кэш не доступен извне |
+| PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406 | orjson 3.13.0 | порча памяти в `dumps`, подмена ключей и чтение освобождённой памяти в `loads`. Пакет есть только в образе llm и venv оценки, его тянут langgraph-sdk, langgraph-checkpoint-postgres и langsmith. Используют его клиент LangGraph Server, `PostgresStore`, трейсинг LangSmith и `ORJSONResponse` — ничего из этого у нас нет; `PostgresSaver` (чекпоинты) работает без orjson. Не включать `LANGSMITH_TRACING` и `LANGCHAIN_TRACING_V2`, пока нет исправления |
+| CVE-2026-137940 | pillow 13.0.0 | падение процесса при делении в `ImageMath`; ни наш код, ни зависимости его не вызывают |
+
 **Тесты:**
 - `tests/config/test_docling_requirements.py::test_versions_match_uv_lock`
 - `tests/config/test_repo_hygiene.py::test_dockerfile_images_are_pinned`
 - `llm/tests/test_eval.py::test_requirements_eval_pinned`
+- `tests/config/test_accepted_vulns.py::test_ignored_vulns_are_documented`
+- `tests/config/test_accepted_vulns.py::test_vulnerable_code_is_not_used`
+- `tests/config/test_accepted_vulns.py::test_langsmith_tracing_is_not_configured`
+- `tests/config/test_accepted_vulns.py::test_orjson_is_only_in_llm`
 - `tests/config/test_models_vector_models.py::test_runtime_is_offline_with_baked_cache`
 
 **Остаётся:** закрепление образов по digest (`@sha256:…`) вместо тегов; подпись образов
