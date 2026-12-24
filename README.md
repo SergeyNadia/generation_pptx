@@ -90,6 +90,8 @@ make env && make up && make stack-check
 
 Метки pytest: `integration` (нужны TEST_* адреса Postgres, S3, Qdrant, Redis), `security`,
 `stack` и `live` (по умолчанию не запускаются).
+Что нужно каждой группе тестов и почему тест пропущен — в [tests/README.md](tests/README.md).
+На Windows часть тестов mcp помечена «только Linux» — их запускают в WSL или в CI.
 
 ### Интеграционные тесты
 
@@ -185,7 +187,7 @@ generation_pptx/
 ├── compose.yaml         единственный compose (14 сервисов, 14 сетей, 4 тома)
 ├── .env.example         шаблон единого .env
 ├── pyproject.toml       uv workspace: libs/contracts, backend, llm, models, mcp
-├── scripts/             gen_service_keys.py, check_stack.py, backup.py, load_test.py, …
+├── scripts/             gen_service_keys.py, check_stack.py, backup.py, load_test.py, langfuse_dump.py, …
 ├── tests/               политика compose, гигиена репозитория, сквозные тесты сервисов
 ├── eval/                датасеты и отчёты оценки
 ├── examples/            library_mode.py — режим C (библиотека)
@@ -197,6 +199,23 @@ generation_pptx/
 `frontend/tests` и `frontend/e2e`); в корневой `tests/` — только то, что затрагивает несколько
 сервисов. Python-сервисы собираются из корня репозитория
 (`docker build -f backend/docker/Dockerfile .`): им нужны `uv.lock` и `libs/contracts`.
+
+### Описание папок
+
+У каждой папки есть свой `README.md`: что делает сервис, из чего состоит, какие настройки и
+как его проверять.
+
+| Папка | README |
+|---|---|
+| frontend | [frontend/README.md](frontend/README.md) |
+| backend (и worker) | [backend/README.md](backend/README.md) |
+| llm — Core Engine | [llm/README.md](llm/README.md) |
+| models | [models/README.md](models/README.md) |
+| mcp | [mcp/README.md](mcp/README.md) |
+| общие контракты | [libs/contracts/README.md](libs/contracts/README.md) |
+| балансировщики | [lb/README.md](lb/README.md) |
+| postgres, redis, qdrant, seaweedfs | [postgres](postgres/README.md), [redis](redis/README.md), [qdrant](qdrant/README.md), [seaweedfs](seaweedfs/README.md) |
+| scripts, tests, eval, examples, docs | [scripts](scripts/README.md), [tests](tests/README.md), [eval](eval/README.md), [examples](examples/README.md), [docs](docs/README.md) |
 
 ## Если что-то не поднимается
 
